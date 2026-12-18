@@ -542,6 +542,15 @@ fn validate_profile(
             format!("{base}.displays"),
             "must contain at least one display",
         ));
+    } else if !profile
+        .displays
+        .iter()
+        .any(|display| display.role == DisplayRole::Playfield)
+    {
+        issues.push(ValidationIssue::new(
+            format!("{base}.displays"),
+            "must contain at least one display with role `playfield`",
+        ));
     }
 
     let match_set: BTreeSet<&str> = valid_match_displays.iter().map(String::as_str).collect();
@@ -622,7 +631,7 @@ fn validate_profile(
                 format!("{display_base}.scale"),
                 "must be a positive finite number",
             ));
-        } else if require_scale_1 && (display.scale - 1.0).abs() > f64::EPSILON {
+        } else if require_scale_1 && display.scale != 1.0 {
             issues.push(ValidationIssue::new(
                 format!("{display_base}.scale"),
                 "must be 1.0 when preferences.require_scale_1 is true",

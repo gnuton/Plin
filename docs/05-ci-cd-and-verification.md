@@ -28,9 +28,9 @@ Two workflow files live under `.github/workflows/`. Both invoke scripts in `scri
 
 **Pinned tools and caches**
 
-- Rust version pinned in `rust/rust-toolchain.toml`; `rust/Cargo.lock` committed.
+- Rust version pinned in root `rust-toolchain.toml`; `rust/Cargo.lock` committed.
 - Node version pinned in `web/.node-version`; pnpm version pinned in `web/package.json` `packageManager`; `web/pnpm-lock.yaml` committed.
-- Lockfile enforcement: dependency-resolving Rust commands use `--locked` (`cargo build --locked`, `cargo clippy --locked`, `cargo test --locked`). `cargo fmt --all -- --check` does not accept `--locked`, so the format script runs it and then checks `git diff --exit-code -- rust/Cargo.lock` (failing if the lockfile is missing or changed). Every local and CI web install runs `pnpm install --frozen-lockfile` in `web/` before typecheck, test, and build, and CI checks `git diff --exit-code -- web/pnpm-lock.yaml`. A missing or out-of-date lockfile fails CI.
+- Lockfile enforcement: dependency-resolving Rust commands use `--locked` (`cargo build --locked`, `cargo clippy --locked`, `cargo test --locked`). `cargo fmt --manifest-path rust/Cargo.toml --all -- --check` does not accept `--locked`, so the format script runs it and then checks `git diff --exit-code -- rust/Cargo.lock` (failing if the lockfile is missing or changed). Every local and CI web install runs `pnpm install --frozen-lockfile` in `web/` before typecheck, test, and build, and CI checks `git diff --exit-code -- web/pnpm-lock.yaml`. A missing or out-of-date lockfile fails CI.
 - GitHub Actions pinned by full commit SHA and updated by reviewed changes.
 - Caches are keyed by lockfile hash and toolchain version: Cargo registry/target cache keyed on `rust/Cargo.lock` and the Rust toolchain; pnpm store cache keyed on `web/pnpm-lock.yaml`. Caches never contain staging data, test keys used for production, or release artifacts.
 - Required runner tools: `bash`, `git`, `tar`, `gzip`, `sha256sum`, `dpkg-deb`, Rust with `rustfmt` and `clippy`, Node and pnpm, and a pinned `actionlint` binary or action.
@@ -42,7 +42,7 @@ Two workflow files live under `.github/workflows/`. Both invoke scripts in `scri
 | `inventory` | `ubuntu-latest` | `scripts/ci/check-test-inventory.sh` | Verifies every local test target is registered in the inventory and invoked by a workflow job, and that workflow jobs do not invoke unregistered scripts |
 | `docs` | `ubuntu-latest` | `scripts/ci/check-docs-links.sh` | Checks relative Markdown links across `docs/` |
 | `workflow-lint` | `ubuntu-latest` | `scripts/ci/lint-workflows.sh` | Runs pinned `actionlint` on `.github/workflows/*.yml` |
-| `rust` | `ubuntu-latest` | `scripts/ci/format-rust.sh`, `scripts/ci/lint-rust.sh`, `scripts/ci/test-rust.sh` | `cargo fmt --all -- --check` with `rust/Cargo.lock` unchanged check, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` |
+| `rust` | `ubuntu-latest` | `scripts/ci/format-rust.sh`, `scripts/ci/lint-rust.sh`, `scripts/ci/test-rust.sh` | `cargo fmt --manifest-path rust/Cargo.toml --all -- --check` with `rust/Cargo.lock` unchanged check, `cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings`, `cargo test --manifest-path rust/Cargo.toml --workspace --all-targets --locked` |
 | `web` | `ubuntu-latest` | `scripts/ci/test-web.sh` | `(cd web && pnpm install --frozen-lockfile)`, `pnpm --dir web typecheck`, `pnpm --dir web test`, `pnpm --dir web build` |
 | `scripts` | `ubuntu-latest` | `scripts/ci/test-scripts.sh` | Shell syntax checks and script tests, including CLI smoke tests |
 | `feed` | `ubuntu-latest` | `scripts/ci/test-feed.sh` | Open Tables feed security fixtures against a local loopback fixture server with committed test keys and no live network |
@@ -97,9 +97,9 @@ Every required check is listed here and invoked by a named workflow job. The loc
 
 | ID | Required check | Local source of truth | Workflow job | Required on PR/push |
 |---|---|---|---|---|
-| TI-01 | Rust formatting (`cargo fmt --all -- --check`; `rust/Cargo.lock` unchanged check) | `scripts/ci/format-rust.sh` | `rust` | Yes |
-| TI-02 | Rust lint (`cargo clippy --locked --workspace --all-targets -- -D warnings`) | `scripts/ci/lint-rust.sh` | `rust` | Yes |
-| TI-03 | Rust unit and contract tests (`cargo test --locked --workspace --all-targets`) | `scripts/ci/test-rust.sh` | `rust` | Yes |
+| TI-01 | Rust formatting (`cargo fmt --manifest-path rust/Cargo.toml --all -- --check`; `rust/Cargo.lock` unchanged check) | `scripts/ci/format-rust.sh` | `rust` | Yes |
+| TI-02 | Rust lint (`cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings`) | `scripts/ci/lint-rust.sh` | `rust` | Yes |
+| TI-03 | Rust unit and contract tests (`cargo test --manifest-path rust/Cargo.toml --workspace --all-targets --locked`) | `scripts/ci/test-rust.sh` | `rust` | Yes |
 | TI-04 | Config schema, precedence, atomic write, snapshot, and recovery tests | `scripts/ci/test-rust.sh` (`plin-config`) | `rust` | Yes |
 | TI-05 | Golden VPX argument/INI generation and profile/EDID matching tests | `scripts/ci/test-rust.sh` (`plin-vpx`, `plin-core`) | `rust` | Yes |
 | TI-06 | Web typecheck | `scripts/ci/test-web.sh` | `web` | Yes |
@@ -147,7 +147,7 @@ No required check may depend on live external network access. Feed tests use `12
 1. Each local script target in the inventory maps to a workflow job that invokes it.
 2. Run `scripts/ci/check-test-inventory.sh` locally and in CI; a mismatch fails the step.
 3. Keep toolchain versions, lockfiles, and action pins identical between local documentation and workflows.
-4. Enforce lockfile parity in local scripts and CI: `cargo build --locked`, `cargo clippy --locked`, and `cargo test --locked` for dependency-resolving Rust commands; `cargo fmt --all -- --check` (which does not accept `--locked`) is followed by a check that `rust/Cargo.lock` is unchanged; every web install uses `pnpm install --frozen-lockfile` in `web/`. Lockfile changes require an intentional committed lockfile update; drift fails CI.
+4. Enforce lockfile parity in local scripts and CI: `cargo build --locked`, `cargo clippy --locked`, and `cargo test --locked` for dependency-resolving Rust commands; `cargo fmt --manifest-path rust/Cargo.toml --all -- --check` (which does not accept `--locked`) is followed by a check that `rust/Cargo.lock` is unchanged; every web install uses `pnpm install --frozen-lockfile` in `web/`. Lockfile changes require an intentional committed lockfile update; drift fails CI.
 5. If a CI-only failure appears, reproduce locally or add the missing local check before changing the workflow.
 6. No local-only required test and no workflow-only hidden check.
 

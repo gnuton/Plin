@@ -21,6 +21,7 @@ lockfile_hash_before="$(sha256sum rust/Cargo.lock | awk '{print $1}')"
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 
 # cargo fmt does not accept --locked; verify it did not change the lockfile.
+git diff --exit-code -- rust/Cargo.lock
 lockfile_hash_after="$(sha256sum rust/Cargo.lock | awk '{print $1}')"
 if [ "${lockfile_hash_before}" != "${lockfile_hash_after}" ]; then
   echo "error: rust/Cargo.lock changed during the formatting check" >&2
@@ -28,4 +29,4 @@ if [ "${lockfile_hash_before}" != "${lockfile_hash_after}" ]; then
 fi
 
 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
-cargo test --manifest-path rust/Cargo.toml --workspace --locked
+cargo test --manifest-path rust/Cargo.toml --workspace --all-targets --locked

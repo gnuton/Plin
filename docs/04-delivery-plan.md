@@ -198,7 +198,8 @@ Pass criteria and failure decisions below mirror [03-architecture-decision.md](0
 ```text
 plin/
 ├─ docs/                     # 00-05, ADRs, runbooks, support matrix (later), research/
-├─ rust/                     # Cargo workspace, Cargo.lock committed, rust-toolchain.toml
+├─ rust-toolchain.toml       # Pinned Rust toolchain (repo root)
+├─ rust/                     # Cargo workspace, Cargo.lock committed
 │  └─ crates/
 │     ├─ plin-config/        # schema, TOML + JSON Schema, precedence, snapshots, migrations
 │     ├─ plin-vpx/           # vpx109 adapter, capability manifest, golden INI emission

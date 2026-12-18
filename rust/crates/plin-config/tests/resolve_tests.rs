@@ -425,6 +425,54 @@ fn require_scale_1_preference_governs_launch_scale_overrides() {
 }
 
 #[test]
+fn launch_scale_require_one_rejects_near_one_values() {
+    let config = Config::example();
+    for scale in [1.0000000000000002_f64, 0.9999999999999999_f64] {
+        let mut displays = BTreeMap::new();
+        displays.insert(
+            DisplayRole::Playfield,
+            DisplayOverride {
+                scale: Some(scale),
+                ..DisplayOverride::default()
+            },
+        );
+        let overrides = LaunchOverrides {
+            displays,
+            ..LaunchOverrides::default()
+        };
+        let error =
+            resolve_table(&config, "cabinet", &table_id("vps:1234"), &overrides).unwrap_err();
+        match error {
+            ResolveError::InvalidOverride { field, message } => {
+                assert!(field.ends_with(".scale"), "{field}");
+                assert!(message.contains("require_scale_1"), "{message}");
+            }
+            other => panic!("unexpected error for {scale}: {other:?}"),
+        }
+    }
+
+    let mut displays = BTreeMap::new();
+    displays.insert(
+        DisplayRole::Playfield,
+        DisplayOverride {
+            scale: Some(1.0),
+            ..DisplayOverride::default()
+        },
+    );
+    let overrides = LaunchOverrides {
+        displays,
+        ..LaunchOverrides::default()
+    };
+    let effective = resolve_table(&config, "cabinet", &table_id("vps:1234"), &overrides).unwrap();
+    let playfield = effective
+        .displays
+        .iter()
+        .find(|display| display.role == DisplayRole::Playfield)
+        .unwrap();
+    assert_eq!(playfield.scale, 1.0);
+}
+
+#[test]
 fn invalid_launch_overrides_are_rejected_with_field_paths() {
     let config = Config::example();
 

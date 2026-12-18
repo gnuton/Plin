@@ -404,7 +404,7 @@ fn validate_launch_overrides(
                     "must be a positive finite number",
                 ));
             }
-            if require_scale_1 && (scale - 1.0).abs() > f64::EPSILON {
+            if require_scale_1 && scale != 1.0 {
                 return Err(invalid_override(
                     format!("{base}.scale"),
                     "must be 1.0 when preferences.require_scale_1 is true",

@@ -316,6 +316,52 @@ fn scale_must_be_one_when_preference_requires_it() {
 }
 
 #[test]
+fn scale_require_one_rejects_near_one_values() {
+    let mut config = Config::example();
+    config.preferences.require_scale_1 = true;
+    for scale in [1.0000000000000002_f64, 0.9999999999999999_f64] {
+        config.profiles.get_mut("cabinet").unwrap().displays[1].scale = scale;
+        let issues = config.validate();
+        let issue = issues
+            .iter()
+            .find(|issue| issue.path == "profiles.cabinet.displays[1].scale")
+            .unwrap_or_else(|| panic!("expected scale issue for {scale}, got {issues:?}"));
+        assert!(issue.message.contains("require_scale_1"), "{issue:?}");
+    }
+
+    config.profiles.get_mut("cabinet").unwrap().displays[1].scale = 1.0;
+    assert!(config.validate().is_empty());
+}
+
+#[test]
+fn profile_requires_a_playfield_display() {
+    // Backglass only: fails even though the profile has a display.
+    let mut config = Config::example();
+    let profile = config.profiles.get_mut("cabinet").unwrap();
+    let backglass = profile.displays[1].clone();
+    profile.displays = vec![backglass];
+    let issues = config.validate();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].path, "profiles.cabinet.displays");
+    assert!(issues[0].message.contains("playfield"), "{issues:?}");
+
+    // Backglass plus unused: still no playfield, still fails.
+    let mut config = Config::example();
+    let profile = config.profiles.get_mut("cabinet").unwrap();
+    let backglass = profile.displays[1].clone();
+    let mut unused = profile.displays[2].clone();
+    unused.role = DisplayRole::Unused;
+    profile.displays = vec![backglass, unused];
+    let issues = config.validate();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].path, "profiles.cabinet.displays");
+    assert!(issues[0].message.contains("playfield"), "{issues:?}");
+
+    // The checked-in example still passes with its playfield display.
+    assert!(Config::example().validate().is_empty());
+}
+
+#[test]
 fn audio_input_dof_sections_are_validated() {
     let mut config = Config::example();
     {
