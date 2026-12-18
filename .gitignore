@@ -1,0 +1,52 @@
+# Rust build outputs
+/rust/target/
+**/target/
+
+# Web app dependencies and build outputs
+/web/node_modules/
+/web/dist/
+/web/coverage/
+/web/.vite/
+/web/.svelte-kit/
+
+# Packaging and release outputs
+/dist/
+/build/
+/out/
+/artifacts/
+/release/
+*.deb
+*.rpm
+*.AppImage
+*.flatpak
+
+# Coverage and profiling outputs
+/coverage/
+*.profraw
+*.profdata
+lcov.info
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+
+# Python (frontend bridge and tooling)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Secrets and local environment
+*.key
+*.pem
+*.p12
+.env
+.env.*

@@ -1,0 +1,17 @@
+Plin
+Copyright (C) 2026 Plin contributors
+
+Plin is licensed under the GNU General Public License, version 3 or (at your
+option) any later version (SPDX-License-Identifier: GPL-3.0-or-later). See
+LICENSE for the full license text.
+
+Third-party components
+----------------------
+
+Third-party component attribution and license notices are pending. No
+third-party runtime, engine, frontend, table, ROM, media, or other content is
+bundled in this repository at this walking-skeleton stage. As third-party
+components are added, their licenses, notices, source links, and SBOM entries
+will be recorded here and in the release notices.
+
+"Plin" is a working codename pending trademark and namespace clearance.
