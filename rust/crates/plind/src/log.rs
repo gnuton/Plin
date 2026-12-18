@@ -65,7 +65,7 @@ impl LogWriter {
             .unwrap_or_else(|poison| poison.into_inner());
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
-                crate::util::create_dir_safe(parent, 0o700)?;
+                crate::util::ensure_private_dir(parent)?;
             }
         }
         ensure_parent_not_symlink(&self.path)?;

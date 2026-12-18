@@ -82,9 +82,9 @@ pub fn ip_is_loopback(ip: IpAddr) -> bool {
     ip.is_loopback()
 }
 
-/// Creates a directory (and missing ancestors) without following symlinks and
-/// with the requested mode for newly-created directories. The final directory
-/// is always checked to be a real directory and its mode is enforced.
+/// Creates missing directories without following symlinks. Only directories
+/// created by this call receive `mode`; pre-existing directories are validated
+/// as real directories but their permissions are never modified.
 pub fn create_dir_safe(path: &Path, mode: u32) -> Result<(), DaemonError> {
     if path.as_os_str().is_empty() {
         return Err(DaemonError::invalid(
@@ -130,12 +130,16 @@ pub fn create_dir_safe(path: &Path, mode: u32) -> Result<(), DaemonError> {
                         format!("{} exists and is not a directory", current.display()),
                     ));
                 }
+                // Never chmod pre-existing directories, including root-owned
+                // output parents such as /tmp or user documents directories.
             }
             Err(source) if source.kind() == io::ErrorKind::NotFound => {
                 DirBuilder::new()
                     .mode(mode)
                     .create(&current)
                     .map_err(|source| DaemonError::io(&current, source))?;
+                // mkdir is subject to umask; set the exact requested mode only
+                // for a directory created here.
                 fs::set_permissions(&current, fs::Permissions::from_mode(mode))
                     .map_err(|source| DaemonError::io(&current, source))?;
             }
@@ -149,8 +153,50 @@ pub fn create_dir_safe(path: &Path, mode: u32) -> Result<(), DaemonError> {
             format!("{} is not a real directory", path.display()),
         ));
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|source| DaemonError::io(path, source))?;
+    Ok(())
+}
+
+/// Ensures a Plin-managed private directory exists. Missing components are
+/// created with mode `0700`; existing directories are never chmodded.
+pub fn ensure_private_dir(path: &Path) -> Result<(), DaemonError> {
+    create_dir_safe(path, 0o700)
+}
+
+/// Ensures a user-supplied output/restore parent directory exists without
+/// changing pre-existing directory modes. Missing components are created with
+/// standard `0755` permissions (subject to umask then set explicitly).
+pub fn ensure_output_parent(path: &Path) -> Result<(), DaemonError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_dir_safe(parent, 0o755)?;
+        }
+    }
+    Ok(())
+}
+
+/// Ensures a user-supplied output directory exists without changing
+/// pre-existing permissions. Missing components are created with `0755`.
+pub fn ensure_output_dir(path: &Path) -> Result<(), DaemonError> {
+    create_dir_safe(path, 0o755)
+}
+
+/// Validates that an existing directory has exactly `expected_mode` (low 12
+/// permission bits). Used by explicit managed-directory checks; never chmods.
+pub fn validate_dir_mode(path: &Path, expected_mode: u32) -> Result<(), DaemonError> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| DaemonError::io(path, source))?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return Err(DaemonError::invalid(
+            "invalid_path",
+            format!("{} is not a real directory", path.display()),
+        ));
+    }
+    let actual = metadata.permissions().mode() & 0o7777;
+    if actual != expected_mode {
+        return Err(DaemonError::forbidden(format!(
+            "directory {} has mode {actual:04o}; expected {expected_mode:04o}; fix permissions explicitly",
+            path.display()
+        )));
+    }
     Ok(())
 }
 
@@ -358,16 +404,84 @@ mod tests {
     }
 
     #[test]
-    fn safe_directory_creation_rejects_symlinks_and_sets_mode() {
+    fn safe_directory_creation_never_chmods_existing_directories() {
         let dir = tempfile::tempdir().unwrap();
         let created = dir.path().join("a/b");
-        create_dir_safe(&created, 0o700).unwrap();
-        let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
+        ensure_private_dir(&created).unwrap();
+        assert_eq!(
+            fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(created.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let existing = dir.path().join("existing-755");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        let nested = existing.join("new-private");
+        ensure_private_dir(&nested).unwrap();
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        ensure_private_dir(&existing).unwrap();
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let existing_private = dir.path().join("existing-700");
+        fs::create_dir(&existing_private).unwrap();
+        fs::set_permissions(&existing_private, fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_output_dir(&existing_private).unwrap();
+        ensure_output_parent(&existing_private.join("out.txt")).unwrap();
+        assert_eq!(
+            fs::metadata(&existing_private)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let new_output_parent = dir.path().join("out-parent");
+        ensure_output_parent(&new_output_parent.join("file.txt")).unwrap();
+        assert_eq!(
+            fs::metadata(&new_output_parent)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
 
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&created, &link).unwrap();
         assert!(create_dir_safe(&link.join("c"), 0o700).is_err());
+    }
+
+    #[test]
+    fn validate_dir_mode_is_explicit_and_never_chmods() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("mode-test");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_dir_mode(&target, 0o700).is_err());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        validate_dir_mode(&target, 0o700).unwrap();
     }
 
     #[test]

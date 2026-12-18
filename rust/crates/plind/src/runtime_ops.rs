@@ -15,7 +15,7 @@ use plin_runtime::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::DaemonError;
-use crate::util::{create_dir_safe, decode_hex, read_file_strict};
+use crate::util::{decode_hex, ensure_private_dir, read_file_strict};
 
 pub const RUNTIME_OPS_SCHEMA: u32 = 1;
 
@@ -286,20 +286,103 @@ pub struct RollbackReport {
 
 /// Rolls the runtime store active pointer back to the previous runtime and
 /// updates `runtime.id` in the active config atomically when it is valid.
+///
+/// The config update is fully prepared before the runtime pointer changes. If
+/// the atomic config save fails, the runtime state swap is rolled back so the
+/// runtime active/previous pair and config remain consistent and a retry does
+/// not flip back unexpectedly.
 pub fn rollback_runtime(
     config_path: &Path,
     data_dir: &Path,
 ) -> Result<RollbackReport, DaemonError> {
+    rollback_runtime_with(config_path, data_dir, |path, config| {
+        ConfigStore::save_atomic(path, config).map_err(DaemonError::from)
+    })
+}
+
+fn rollback_runtime_with<F>(
+    config_path: &Path,
+    data_dir: &Path,
+    save_config: F,
+) -> Result<RollbackReport, DaemonError>
+where
+    F: FnOnce(&Path, &Config) -> Result<(), DaemonError>,
+{
     let runtime_store = data_dir.join("runtimes");
     let store = RuntimeStore::new(&runtime_store);
-    let previous_active = store.active().map_err(|error| DaemonError::InvalidInput {
-        code: "runtime_state_invalid",
-        message: format!(
-            "cannot read runtime state in {}: {error}",
-            runtime_store.display()
-        ),
-    })?;
-    let new_active = match store.rollback() {
+    let (active_before, previous_before) =
+        store
+            .active_and_previous()
+            .map_err(|error| DaemonError::InvalidInput {
+                code: "runtime_state_invalid",
+                message: format!(
+                    "cannot read runtime state in {}: {error}",
+                    runtime_store.display()
+                ),
+            })?;
+    let Some(active_before_id) = active_before.clone() else {
+        return Err(DaemonError::InvalidInput {
+            code: "rollback_unavailable",
+            message: format!(
+                "no active runtime is recorded in {}; install two verified runtimes before rolling back",
+                runtime_store.display()
+            ),
+        });
+    };
+    let Some(new_active) = previous_before.clone() else {
+        return Err(DaemonError::InvalidInput {
+            code: "rollback_unavailable",
+            message: format!(
+                "no previous runtime is available for rollback in {}; install the previous verified runtime first",
+                runtime_store.display()
+            ),
+        });
+    };
+
+    // Prepare and validate the config update before mutating runtime state.
+    let mut config_report = RollbackConfigReport {
+        path: config_path.to_path_buf(),
+        present: false,
+        updated: false,
+        runtime_id: None,
+        warning: None,
+    };
+    let mut pending_config: Option<Config> = None;
+    match fs::symlink_metadata(config_path) {
+        Ok(metadata) => {
+            config_report.present = true;
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                config_report.warning = Some(format!(
+                    "configuration {} is not a safe regular file; runtime.id was not updated",
+                    config_path.display()
+                ));
+            } else {
+                match Config::load_strict(config_path) {
+                    Ok(mut config) => {
+                        let config_runtime_id = config.runtime.id.clone();
+                        if config_runtime_id != new_active {
+                            config.runtime.id = new_active.clone();
+                            config.validate_strict()?;
+                            pending_config = Some(config);
+                            config_report.runtime_id = Some(new_active.clone());
+                        } else {
+                            config_report.runtime_id = Some(config_runtime_id);
+                        }
+                    }
+                    Err(error) => {
+                        config_report.warning = Some(format!(
+                            "configuration {} is invalid; runtime.id was not updated: {error}",
+                            config_path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => return Err(DaemonError::io(config_path, source)),
+    }
+
+    let rolled_back = match store.rollback() {
         Ok(id) => id,
         Err(RuntimeError::NoActiveRuntime) => {
             return Err(DaemonError::InvalidInput {
@@ -321,50 +404,72 @@ pub fn rollback_runtime(
         }
         Err(error) => return Err(error.into()),
     };
+    if rolled_back != new_active {
+        // Defensive: concurrent state mutation between read and rollback.
+        let restore = store.rollback();
+        let _ = restore;
+        return Err(DaemonError::InvalidInput {
+            code: "runtime_state_changed",
+            message: format!(
+                "runtime state changed concurrently in {}; expected previous runtime `{new_active}`, found `{rolled_back}`",
+                runtime_store.display()
+            ),
+        });
+    }
 
-    let mut config_report = RollbackConfigReport {
-        path: config_path.to_path_buf(),
-        present: false,
-        updated: false,
-        runtime_id: None,
-        warning: None,
-    };
-    match fs::symlink_metadata(config_path) {
-        Ok(metadata) => {
-            config_report.present = true;
-            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-                config_report.warning = Some(format!(
-                    "configuration {} is not a safe regular file; runtime.id was not updated",
-                    config_path.display()
-                ));
-            } else {
-                match Config::load_strict(config_path) {
-                    Ok(mut config) => {
-                        if config.runtime.id != new_active {
-                            config.runtime.id = new_active.clone();
-                            ConfigStore::save_atomic(config_path, &config)?;
-                            config_report.updated = true;
-                        }
-                        config_report.runtime_id = Some(config.runtime.id);
+    if let Some(config) = pending_config {
+        if let Err(save_error) = save_config(config_path, &config) {
+            // Failure-atomicity: undo the runtime swap so active/previous and
+            // the config remain consistent and retries start from the same
+            // state instead of toggling backwards.
+            let restore_result = store.rollback();
+            match restore_result {
+                Ok(restored) if restored == active_before_id => {
+                    let state_after = store.active_and_previous();
+                    if state_after.as_ref().ok().is_some_and(|pair| {
+                        pair.0.as_deref() == Some(active_before_id.as_str())
+                            && pair.1 == previous_before
+                    }) {
+                        return Err(save_error);
                     }
-                    Err(error) => {
-                        config_report.warning = Some(format!(
-                            "configuration {} is invalid; runtime.id was not updated: {error}",
-                            config_path.display()
-                        ));
-                    }
+                    return Err(DaemonError::InvalidInput {
+                        code: "rollback_restore_failed",
+                        message: format!(
+                            "config update failed ({save_error}) and runtime state restoration could not be verified: {}",
+                            state_after
+                                .err()
+                                .map(|error| error.to_string())
+                                .unwrap_or_else(|| "state mismatch".to_string())
+                        ),
+                    });
+                }
+                Ok(restored) => {
+                    return Err(DaemonError::InvalidInput {
+                        code: "rollback_restore_failed",
+                        message: format!(
+                            "config update failed ({save_error}) and runtime state restored unexpected runtime `{restored}`"
+                        ),
+                    });
+                }
+                Err(restore_error) => {
+                    return Err(DaemonError::InvalidInput {
+                        code: "rollback_restore_failed",
+                        message: format!(
+                            "config update failed ({save_error}) and failed to restore runtime state: {restore_error}"
+                        ),
+                    });
                 }
             }
         }
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => return Err(DaemonError::io(config_path, source)),
+        config_report.updated = true;
+        config_report.runtime_id = Some(new_active.clone());
     }
 
     Ok(RollbackReport {
         schema: RUNTIME_OPS_SCHEMA,
         data_dir: data_dir.to_path_buf(),
         runtime_store,
-        previous_active,
+        previous_active: active_before,
         new_active,
         config: config_report,
         changed: true,
@@ -398,7 +503,7 @@ pub fn runtime_trust_key_ids(keys_dir: &Path) -> Result<Vec<String>, DaemonError
 /// Ensures the data directory exists with private permissions (used by CLI
 /// commands that only need path validation).
 pub fn ensure_data_dir(data_dir: &Path) -> Result<(), DaemonError> {
-    create_dir_safe(data_dir, 0o700)
+    ensure_private_dir(data_dir)
 }
 
 #[cfg(test)]
@@ -450,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_verify_and_rollback_use_real_manifests() {
+    fn runtime_verify_rollback_failure_injection_and_unavailable_errors() {
         let dir = tempfile::tempdir().unwrap();
         let keys_dir = dir.path().join("keys");
         fs::create_dir_all(&keys_dir).unwrap();
@@ -537,6 +642,35 @@ mod tests {
         let mut config = Config::example();
         config.runtime.id = "vpx-test-2".to_string();
         ConfigStore::save_atomic(&config_path, &config).unwrap();
+
+        // Failure injection: a config save failure after the runtime swap must
+        // restore active/previous and leave the config unchanged.
+        let state_before = runtime_store.active_and_previous().unwrap();
+        assert_eq!(
+            state_before,
+            (
+                Some("vpx-test-2".to_string()),
+                Some("vpx-test-1".to_string())
+            )
+        );
+        let save_failed = rollback_runtime_with(&config_path, &data_dir, |_path, _config| {
+            Err(DaemonError::invalid(
+                "injected_save_failure",
+                "injected config save failure",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(save_failed.kind(), "injected_save_failure");
+        assert_eq!(
+            runtime_store.active_and_previous().unwrap(),
+            state_before,
+            "runtime active/previous must be restored after config save failure"
+        );
+        assert_eq!(
+            Config::load_strict(&config_path).unwrap().runtime.id,
+            "vpx-test-2"
+        );
+        // Retry with the real atomic save succeeds without flipping backwards.
         let report = rollback_runtime(&config_path, &data_dir).unwrap();
         assert_eq!(report.previous_active.as_deref(), Some("vpx-test-2"));
         assert_eq!(report.new_active, "vpx-test-1");

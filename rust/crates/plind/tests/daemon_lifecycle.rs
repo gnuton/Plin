@@ -490,3 +490,42 @@ fn binary_runtime_dir_flag_sets_runtime_directory_directly() {
     assert!(!state_path.exists());
     assert!(!socket_path.exists());
 }
+
+#[test]
+fn host_plan_autostart_uses_implemented_plind_command_and_help_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    fs::write(&config_path, Config::example().to_toml_string().unwrap()).unwrap();
+    let report = plind::build_host_plan(
+        &config_path,
+        Some("cabinet"),
+        Some(plin_display::SessionKind::X11),
+    )
+    .unwrap();
+    let autostart = report
+        .actions
+        .iter()
+        .find(|action| action.id == "kiosk-autostart")
+        .unwrap();
+    assert!(!autostart.content.contains("--interactive"));
+    let exec_line = autostart
+        .content
+        .lines()
+        .find(|line| line.starts_with("Exec="))
+        .expect("autostart Exec line");
+    let tokens: Vec<&str> = exec_line["Exec=".len()..].split_whitespace().collect();
+    assert_eq!(tokens.first().copied(), Some("plind"));
+    assert!(tokens.contains(&"--listen-port"));
+    let help = Command::new(env!("CARGO_BIN_EXE_plind"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    for token in tokens.iter().skip(1).filter(|token| token.starts_with('-')) {
+        assert!(
+            help_text.contains(token),
+            "autostart flag {token} is not present in plind --help: {help_text}"
+        );
+    }
+}

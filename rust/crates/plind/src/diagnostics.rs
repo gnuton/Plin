@@ -15,8 +15,8 @@ use crate::archive::{write_tar_gz, ArchiveEntry};
 use crate::error::DaemonError;
 use crate::redact::{redact_json_value, RedactionContext};
 use crate::util::{
-    create_dir_safe, encode_hex, ensure_parent_not_symlink, ensure_regular_file_or_absent,
-    now_rfc3339, write_file_atomic,
+    encode_hex, ensure_output_parent, ensure_parent_not_symlink, ensure_private_dir,
+    ensure_regular_file_or_absent, now_rfc3339, write_file_atomic,
 };
 
 pub const DIAGNOSTICS_SCHEMA: u32 = 1;
@@ -267,24 +267,189 @@ fn collect_logs(data_dir: &Path, redaction: &RedactionContext) -> Vec<ArchiveEnt
     output
 }
 
+fn env_text(key: &str, redaction: &RedactionContext) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(|value| redaction.redact(&value))
+}
+
+fn active_profile(config_path: &Path) -> Option<(String, plin_config::ProfileConfig)> {
+    let config = Config::load_strict(config_path).ok()?;
+    let name = config.preferences.default_profile.clone();
+    let profile = config.profiles.get(&name).cloned()?;
+    Some((name, profile))
+}
+
 fn render_system(
     session: Option<SessionKind>,
+    config_path: &Path,
     redaction: &RedactionContext,
 ) -> Result<Vec<u8>, DaemonError> {
     let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    let session_source = if session.is_some() {
+        "override"
+    } else {
+        "detected"
+    };
     let session_kind = session.unwrap_or_else(detect_session_from_env);
+    let display = env_text("DISPLAY", redaction);
+    let wayland_display = env_text("WAYLAND_DISPLAY", redaction);
+    let xdg_session_type = env_text("XDG_SESSION_TYPE", redaction);
+    let desktop = env_text("XDG_CURRENT_DESKTOP", redaction);
+    let session_value = json!({
+        "kind": session_kind.as_str(),
+        "source": session_source,
+        "display": display,
+        "wayland_display": wayland_display,
+        "xdg_session_type": xdg_session_type,
+        "desktop": desktop,
+        "display_env_present": display.is_some(),
+        "wayland_display_env_present": wayland_display.is_some(),
+        "xdg_session_type_present": xdg_session_type.is_some(),
+    });
+
+    let profile_info = active_profile(config_path);
+    let (display_source, display_profile, displays_value, audio_value, input_value, placeholder) =
+        match &profile_info {
+            Some((profile_name, profile)) => {
+                let displays: Vec<Value> = profile
+                    .displays
+                    .iter()
+                    .map(|display| {
+                        json!({
+                            "id": display.id,
+                            "role": display.role,
+                            "connector_hint": display.connector_hint,
+                            "mode": {
+                                "width": display.mode.width,
+                                "height": display.mode.height,
+                                "refresh": display.mode.refresh,
+                                "depth": display.mode.depth,
+                            },
+                            "fullscreen": display.fullscreen,
+                            "output_mode": display.output_mode,
+                            "rect": display.rect,
+                            "scale": display.scale,
+                            "os_rotation": display.os_rotation,
+                            "render_rotation": display.render_rotation,
+                        })
+                    })
+                    .collect();
+                let audio = json!({
+                    "source": "profile",
+                    "profile": profile_name,
+                    "playfield_sink": profile.audio.playfield_sink,
+                    "backglass_sink": profile.audio.backglass_sink,
+                    "playfield_mode": profile.audio.playfield_mode,
+                    "haptic_sink": profile.audio.haptic_sink,
+                    "volume": {
+                        "playfield": profile.audio.volume.playfield,
+                        "backglass": profile.audio.volume.backglass,
+                        "haptic": profile.audio.volume.haptic,
+                    },
+                });
+                let input = json!({
+                    "source": "profile",
+                    "profile": profile_name,
+                    "controller_profile": profile.input.controller_profile,
+                    "use_steam_input": profile.input.use_steam_input,
+                    "nudge_sensor": profile.input.nudge.as_ref().map(|nudge| nudge.sensor.clone()),
+                    "nudge_cabinet_weight_kg": profile
+                        .input
+                        .nudge
+                        .as_ref()
+                        .and_then(|nudge| nudge.cabinet_weight_kg),
+                });
+                (
+                    "profile",
+                    Some(profile_name.clone()),
+                    Value::Array(displays),
+                    audio,
+                    input,
+                    false,
+                )
+            }
+            None => {
+                let displays = json!([{
+                    "role": "unknown",
+                    "connector_hint": null,
+                    "mode": {
+                        "width": null,
+                        "height": null,
+                        "refresh": null,
+                        "depth": null,
+                    },
+                    "fullscreen": null,
+                    "output_mode": null,
+                    "scale": null,
+                    "os_rotation": null,
+                    "render_rotation": null,
+                    "placeholder": true,
+                }]);
+                let audio = json!({
+                    "source": "probe_placeholder",
+                    "profile": null,
+                    "playfield_sink": null,
+                    "backglass_sink": null,
+                    "playfield_mode": null,
+                    "haptic_sink": null,
+                    "volume": {
+                        "playfield": null,
+                        "backglass": null,
+                        "haptic": null,
+                    },
+                    "placeholder": true,
+                });
+                let input = json!({
+                    "source": "probe_placeholder",
+                    "profile": null,
+                    "controller_profile": null,
+                    "use_steam_input": null,
+                    "nudge_sensor": null,
+                    "nudge_cabinet_weight_kg": null,
+                    "placeholder": true,
+                });
+                ("probe_placeholder", None, displays, audio, input, true)
+            }
+        };
+
+    let hardware = json!({
+        "session": session_value.clone(),
+        "displays": displays_value.clone(),
+        "audio": audio_value.clone(),
+        "input": input_value.clone(),
+        "source": display_source,
+        "profile": display_profile,
+        "placeholder": placeholder,
+    });
     let mut value = json!({
         "schema": DIAGNOSTICS_SCHEMA,
+        "plin_version": plin_core::version(),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "kernel_release": kernel,
         "session_kind": session_kind.as_str(),
-        "display_env_present": std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()),
-        "wayland_display_env_present": std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()),
-        "xdg_session_type_present": std::env::var_os("XDG_SESSION_TYPE").is_some_and(|value| !value.is_empty()),
+        "session": session_value,
+        "display_env_present": display.is_some(),
+        "wayland_display_env_present": wayland_display.is_some(),
+        "xdg_session_type_present": xdg_session_type.is_some(),
+        "display_source": display_source,
+        "display_profile": display_profile,
+        "hardware_probe_placeholder": placeholder,
+        "displays": displays_value,
+        "audio": audio_value,
+        "input": input_value,
+        "hardware": hardware,
+        "note": if placeholder {
+            "No valid active profile was found; hardware sections contain explicit probe placeholders."
+        } else {
+            "Display/audio/input summary is derived from the active configuration profile."
+        },
     });
     redact_json_value(&mut value, redaction);
     json_bytes(&value)
@@ -322,7 +487,7 @@ pub fn export_diagnostics(
     });
     entries.push(ArchiveEntry {
         name: "system.json".to_string(),
-        data: render_system(context.session, &redaction)?,
+        data: render_system(context.session, &context.config_path, &redaction)?,
     });
     entries.push(ArchiveEntry {
         name: "config.redacted.toml".to_string(),
@@ -371,16 +536,12 @@ pub fn export_diagnostics(
         Some(path) => path.to_path_buf(),
         None => {
             let exports_dir = context.data_dir.join("exports");
-            create_dir_safe(&exports_dir, 0o700)?;
+            ensure_private_dir(&exports_dir)?;
             let stamp = created_at.replace(':', "");
             exports_dir.join(format!("plin-diagnostics-{stamp}.tar.gz"))
         }
     };
-    if let Some(parent) = destination.parent() {
-        if !parent.as_os_str().is_empty() {
-            create_dir_safe(parent, 0o700)?;
-        }
-    }
+    ensure_output_parent(&destination)?;
     ensure_parent_not_symlink(&destination)?;
     ensure_regular_file_or_absent(&destination)?;
     write_file_atomic(&destination, &archive_bytes, 0o600)?;
@@ -622,5 +783,184 @@ mod tests {
             .unwrap()
             .iter()
             .any(|item| item["path"] == "logs/plind.log"));
+
+        let system: Value = serde_json::from_slice(
+            &entries
+                .iter()
+                .find(|entry| entry.name == "system.json")
+                .unwrap()
+                .data,
+        )
+        .unwrap();
+        assert_eq!(system["os"], std::env::consts::OS);
+        assert_eq!(system["arch"], std::env::consts::ARCH);
+        assert!(system.get("kernel_release").is_some());
+        assert_eq!(system["plin_version"], "0.1.0-alpha.1");
+        assert_eq!(system["session"]["kind"], "x11");
+        assert_eq!(system["session"]["source"], "override");
+        assert_eq!(system["display_source"], "profile");
+        assert_eq!(system["display_profile"], "cabinet");
+        assert_eq!(system["hardware"]["displays"].as_array().unwrap().len(), 3);
+        assert_eq!(system["hardware"]["audio"]["source"], "profile");
+        assert_eq!(
+            system["hardware"]["input"]["controller_profile"],
+            "standard-gamepad"
+        );
+        let displays = system["displays"].as_array().unwrap();
+        assert_eq!(displays.len(), 3);
+        let roles: Vec<&str> = displays
+            .iter()
+            .map(|display| display["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["playfield", "backglass", "dmd"]);
+        assert_eq!(displays[0]["connector_hint"], "DP-1");
+        assert_eq!(displays[1]["connector_hint"], "HDMI-A-1");
+        assert_eq!(displays[2]["connector_hint"], "DP-2");
+        assert_eq!(displays[0]["mode"]["width"], 1080);
+        assert_eq!(displays[0]["mode"]["height"], 1920);
+        assert_eq!(displays[0]["mode"]["refresh"], 120);
+        assert_eq!(displays[0]["render_rotation"], 90);
+        assert_eq!(system["audio"]["source"], "profile");
+        assert_eq!(system["audio"]["playfield_mode"], "ssf");
+        assert_eq!(system["audio"]["volume"]["backglass"], 100);
+        let sink = system["audio"]["playfield_sink"].as_str().unwrap();
+        assert!(!sink.contains("CONFIGSECRET123"), "{sink}");
+        assert_eq!(system["input"]["source"], "profile");
+        assert_eq!(system["input"]["controller_profile"], "standard-gamepad");
+        assert_eq!(system["input"]["use_steam_input"], false);
+        assert!(system["input"]["nudge_sensor"].is_null());
+    }
+
+    #[test]
+    fn export_preserves_existing_directory_modes_and_handles_tmp_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("missing/config.toml");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let context = DiagnosticsContext {
+            config_path: config_path.clone(),
+            data_dir: data_dir.clone(),
+            session: Some(SessionKind::X11),
+            extra_secrets: Vec::new(),
+        };
+
+        // Existing 0755 output parent stays 0755.
+        let output_parent = dir.path().join("existing-output-755");
+        fs::create_dir(&output_parent).unwrap();
+        fs::set_permissions(&output_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = output_parent.join("export.tar.gz");
+        export_diagnostics(&context, Some(&output)).unwrap();
+        assert_eq!(
+            fs::metadata(&output_parent).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(output.is_file());
+
+        // Pre-existing 0755 exports dir is never tightened.
+        let exports_dir = data_dir.join("exports");
+        fs::create_dir(&exports_dir).unwrap();
+        fs::set_permissions(&exports_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        export_diagnostics(&context, None).unwrap();
+        assert_eq!(
+            fs::metadata(&exports_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Newly created managed directories are 0700.
+        let fresh_data = dir.path().join("fresh-data");
+        let fresh_context = DiagnosticsContext {
+            config_path: config_path.clone(),
+            data_dir: fresh_data.clone(),
+            session: Some(SessionKind::X11),
+            extra_secrets: Vec::new(),
+        };
+        let fresh_export = export_diagnostics(&fresh_context, None).unwrap();
+        assert!(fresh_export.path.starts_with(fresh_data.join("exports")));
+        assert_eq!(
+            fs::metadata(&fresh_data).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(fresh_data.join("exports"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // Writing an output file directly under root-owned /tmp must not try to
+        // chmod /tmp (which fails for an unprivileged user and would be unsafe
+        // even for root).
+        let tmp_before = fs::metadata("/tmp").unwrap().permissions().mode() & 0o7777;
+        let unique = format!(
+            "plin-diagnostics-mode-test-{}-{}.tar.gz",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let tmp_output = PathBuf::from("/tmp").join(unique);
+        export_diagnostics(&context, Some(&tmp_output)).unwrap();
+        assert!(tmp_output.is_file());
+        assert_eq!(
+            fs::metadata("/tmp").unwrap().permissions().mode() & 0o7777,
+            tmp_before
+        );
+        fs::remove_file(&tmp_output).unwrap();
+    }
+
+    #[test]
+    fn system_summary_uses_explicit_placeholders_without_a_valid_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let missing_config = dir.path().join("missing/config.toml");
+        let output = dir.path().join("export.tar.gz");
+        let context = DiagnosticsContext {
+            config_path: missing_config,
+            data_dir,
+            session: Some(SessionKind::KWin),
+            extra_secrets: Vec::new(),
+        };
+        export_diagnostics(&context, Some(&output)).unwrap();
+        let raw = fs::read(&output).unwrap();
+        let entries = read_tar_gz(&raw, ArchiveLimits::default(), |_| true).unwrap();
+        let system: Value = serde_json::from_slice(
+            &entries
+                .iter()
+                .find(|entry| entry.name == "system.json")
+                .unwrap()
+                .data,
+        )
+        .unwrap();
+        assert_eq!(system["session"]["kind"], "kwin");
+        assert_eq!(system["hardware_probe_placeholder"], true);
+        assert_eq!(system["display_source"], "probe_placeholder");
+        assert!(system["display_profile"].is_null());
+        assert_eq!(system["hardware"]["placeholder"], true);
+        assert_eq!(system["hardware"]["displays"][0]["placeholder"], true);
+        let displays = system["displays"].as_array().unwrap();
+        assert_eq!(displays.len(), 1);
+        assert_eq!(displays[0]["role"], "unknown");
+        assert_eq!(displays[0]["placeholder"], true);
+        assert!(displays[0]["connector_hint"].is_null());
+        assert!(displays[0]["mode"]["width"].is_null());
+        assert_eq!(system["audio"]["source"], "probe_placeholder");
+        assert_eq!(system["audio"]["placeholder"], true);
+        assert!(system["audio"]["playfield_sink"].is_null());
+        assert_eq!(system["input"]["source"], "probe_placeholder");
+        assert_eq!(system["input"]["placeholder"], true);
+        assert!(system["input"]["controller_profile"].is_null());
+        assert_eq!(system["os"], std::env::consts::OS);
+        assert_eq!(system["arch"], std::env::consts::ARCH);
+        assert_eq!(system["plin_version"], "0.1.0-alpha.1");
     }
 }

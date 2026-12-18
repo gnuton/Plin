@@ -6,7 +6,7 @@ use plin_core::XdgPaths;
 use serde::Serialize;
 
 use crate::error::DaemonError;
-use crate::util::{create_dir_safe, write_file_atomic};
+use crate::util::{ensure_output_dir, ensure_private_dir, write_file_atomic};
 
 pub const STEAM_SHORTCUT_SCHEMA: u32 = 1;
 
@@ -62,9 +62,13 @@ pub fn create_steam_shortcut(
 ) -> Result<SteamShortcutReport, DaemonError> {
     let output_dir = match output_dir {
         Some(path) => crate::util::absolutize_clean(path)?,
-        None => XdgPaths::from_env()?.data_dir().join("steam-shortcut"),
+        None => {
+            let data_dir = XdgPaths::from_env()?.data_dir();
+            ensure_private_dir(&data_dir)?;
+            data_dir.join("steam-shortcut")
+        }
     };
-    create_dir_safe(&output_dir, 0o755)?;
+    ensure_output_dir(&output_dir)?;
     let desktop_file = output_dir.join("plin.desktop");
     let readme_file = output_dir.join("README.md");
     let desktop = desktop_entry_contents();
@@ -98,9 +102,18 @@ mod tests {
 
     #[test]
     fn writes_launcher_and_instructions_without_touching_steam() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("shortcut");
+        fs::create_dir(&out).unwrap();
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
         let report = create_steam_shortcut(Some(&out)).unwrap();
+        assert_eq!(
+            fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "steam-shortcut must not widen an existing 0700 output directory"
+        );
         assert!(!report.steam_vdf_modified);
         assert!(!report.root_required);
         assert!(report.desktop_file.is_file());

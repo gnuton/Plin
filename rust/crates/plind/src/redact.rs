@@ -222,7 +222,10 @@ pub fn redact_json_value(value: &mut serde_json::Value, context: &RedactionConte
         }
         Value::Object(map) => {
             for (key, item) in map.iter_mut() {
-                if sensitive_key(key) {
+                // Structural objects (for example the diagnostics `session`
+                // summary) are recursed so their safe scalar fields remain
+                // visible while sensitive leaf values are masked.
+                if sensitive_key(key) && !item.is_object() {
                     *item = Value::String(REDACTED.to_string());
                 } else {
                     redact_json_value(item, context);
@@ -233,12 +236,15 @@ pub fn redact_json_value(value: &mut serde_json::Value, context: &RedactionConte
     }
 }
 
-fn sensitive_key(key: &str) -> bool {
-    let normalized: String = key
-        .chars()
+fn normalized_key(key: &str) -> String {
+    key.chars()
         .filter(|character| character.is_ascii_alphanumeric())
         .map(|character| character.to_ascii_lowercase())
-        .collect();
+        .collect()
+}
+
+fn sensitive_key(key: &str) -> bool {
+    let normalized = normalized_key(key);
     if normalized.is_empty() {
         return false;
     }
@@ -250,23 +256,71 @@ fn sensitive_key(key: &str) -> bool {
         "password",
         "passwords",
         "passwd",
-        "apikey",
+        "pwd",
+        "passphrase",
+        "passcode",
+        "key",
         "secretkey",
         "privatekey",
         "signingkey",
         "authorization",
+        "authentication",
+        "auth",
         "cookie",
         "cookies",
-        "serial",
-        "serialnumber",
-        "serialno",
+        "setcookie",
+        "sig",
+        "signature",
+        "session",
+        "sessions",
         "sessionid",
         "credential",
         "credentials",
+        "serial",
+        "serialnumber",
+        "serialno",
         "email",
         "bearer",
     ];
     SUFFIXES.iter().any(|suffix| normalized.ends_with(suffix))
+}
+
+/// Header-style values (auth/credential/cookie/token/key-like names) consume
+/// the rest of the line when the delimiter is a colon so multi-word credentials
+/// such as `X-Auth: value with spaces` do not leak trailing words.
+fn header_sensitive_key(key: &str) -> bool {
+    let normalized = normalized_key(key);
+    const HEADER_SUFFIXES: &[&str] = &[
+        "auth",
+        "authorization",
+        "authentication",
+        "cookie",
+        "cookies",
+        "setcookie",
+        "credential",
+        "credentials",
+        "password",
+        "passwords",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "passcode",
+        "token",
+        "secret",
+        "key",
+        "session",
+        "sessionid",
+        "signature",
+        "sig",
+        "bearer",
+        "serial",
+        "serialnumber",
+        "serialno",
+        "email",
+    ];
+    HEADER_SUFFIXES
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
 }
 
 fn find_quoted_end(bytes: &[u8], quote: u8, start_after_quote: usize) -> Option<usize> {
@@ -338,9 +392,7 @@ fn redact_line(line: &str) -> String {
             continue;
         }
         output.push_str(&line[cursor..value_start]);
-        let uppercase_key = key.to_ascii_lowercase();
-        let header_like =
-            uppercase_key.contains("authorization") || uppercase_key.contains("cookie");
+        let header_like = byte == b':' && header_sensitive_key(key);
         let first = bytes[value_start];
         if first == b'"' || first == b'\'' {
             if let Some(close) = find_quoted_end(bytes, first, value_start + 1) {
@@ -538,6 +590,52 @@ mod tests {
         assert!(redacted.contains("[REDACTED_PRIVATE_KEY]"));
         assert!(redacted.contains("before"));
         assert!(redacted.contains("after"));
+    }
+
+    #[test]
+    fn redacts_expanded_query_and_header_secret_keys() {
+        let text = "GET /cb?sig=SIGPLANT1&auth=AUTHPLANT2&key=KEYPLANT3&access_key=ACCESS4\n\
+                    &api-key=APIKEY5&x-api-key=XAPI6&session=SESSION7&session_id=SID8\n\
+                    &token=TOKEN9&access_token=ATOKEN10&secret=SECRET11&password=PASS12\n\
+                    &passwd=PASSWD13&pwd=PWD14&signature=SIG15&credential=CRED16\n\
+                    X-Auth: XAUTH HEADER VALUE 17\n\
+                    X-Api-Key: API KEY HEADER VALUE 18\n\
+                    Proxy-Authorization: Basic PROXYCREDENTIAL19\n\
+                    Set-Cookie: session=COOKIE20; HttpOnly; Path=/\n\
+                    Cookie: a=b; c=COOKIE21\n\
+                    {\"sig\":\"JSONSIG22\",\"auth\":\"JSONAUTH23\",\"key\":\"JSONKEY24\",\"session\":\"JSONSESSION25\",\"pwd\":\"JSONPWD26\"}";
+        let redacted = context().redact(text);
+        for secret in [
+            "SIGPLANT1",
+            "AUTHPLANT2",
+            "KEYPLANT3",
+            "ACCESS4",
+            "APIKEY5",
+            "XAPI6",
+            "SESSION7",
+            "SID8",
+            "TOKEN9",
+            "ATOKEN10",
+            "SECRET11",
+            "PASS12",
+            "PASSWD13",
+            "PWD14",
+            "SIG15",
+            "CRED16",
+            "HEADER VALUE 17",
+            "API KEY HEADER VALUE 18",
+            "PROXYCREDENTIAL19",
+            "COOKIE20",
+            "COOKIE21",
+            "JSONSIG22",
+            "JSONAUTH23",
+            "JSONKEY24",
+            "JSONSESSION25",
+            "JSONPWD26",
+        ] {
+            assert!(!redacted.contains(secret), "leaked {secret} in {redacted}");
+        }
+        assert!(redacted.contains("[REDACTED]"));
     }
 
     #[test]

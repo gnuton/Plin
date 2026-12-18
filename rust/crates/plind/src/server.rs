@@ -41,9 +41,9 @@ use crate::supervisor::{
     DEFAULT_GRACE_PERIOD,
 };
 use crate::util::{
-    absolutize_clean, create_dir_safe, encode_hex, ensure_parent_not_symlink,
-    ensure_regular_file_or_absent, now_rfc3339, validate_identifier_text, validate_loopback_bind,
-    write_file_atomic,
+    absolutize_clean, encode_hex, ensure_parent_not_symlink, ensure_private_dir,
+    ensure_regular_file_or_absent, now_rfc3339, validate_dir_mode, validate_identifier_text,
+    validate_loopback_bind, write_file_atomic,
 };
 
 /// Options for starting `plind`.
@@ -264,8 +264,9 @@ impl Daemon {
                 absolutize_clean(&base.join("plin"))?
             }
         };
-        create_dir_safe(&runtime_dir, 0o700)?;
-        create_dir_safe(&data_dir, 0o700)?;
+        ensure_private_dir(&runtime_dir)?;
+        validate_dir_mode(&runtime_dir, 0o700)?;
+        ensure_private_dir(&data_dir)?;
         let socket_path = runtime_dir.join("plind.sock");
         let state_path = runtime_dir.join("plind.json");
 
@@ -380,6 +381,7 @@ impl Daemon {
             grace_period: options.grace_period,
             extra_env: options.launch_env.clone(),
             redaction_secrets: vec![token.clone()],
+            checkpoint_hook: None,
         };
         let supervisor = Supervisor::new(launch_context, bus.clone());
         let shutdown = Arc::new(AtomicBool::new(false));

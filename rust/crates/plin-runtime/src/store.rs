@@ -94,6 +94,12 @@ impl RuntimeStore {
         Ok(self.read_state()?.active)
     }
 
+    /// Returns `(active, previous)` runtime ids without modifying state.
+    pub fn active_and_previous(&self) -> Result<(Option<String>, Option<String>), RuntimeError> {
+        let state = self.read_state()?;
+        Ok((state.active, state.previous))
+    }
+
     /// Lists installed runtime ids in ascending deterministic order.
     pub fn list_installed(&self) -> Result<Vec<String>, RuntimeError> {
         match fs::symlink_metadata(&self.base_dir) {

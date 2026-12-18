@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 use crate::archive::{read_tar_gz_file, write_tar_gz, ArchiveEntry, ArchiveLimits};
 use crate::error::DaemonError;
 use crate::util::{
-    create_dir_safe, encode_hex, ensure_parent_not_symlink, ensure_regular_file_or_absent,
-    now_rfc3339, validate_relative_path, write_file_atomic,
+    encode_hex, ensure_output_parent, ensure_parent_not_symlink, ensure_private_dir,
+    ensure_regular_file_or_absent, now_rfc3339, validate_relative_path, write_file_atomic,
 };
 
 pub const BACKUP_SCHEMA: u32 = 1;
@@ -467,16 +467,12 @@ pub fn create_backup(
         Some(path) => path.to_path_buf(),
         None => {
             let backups_dir = data_dir.join("backups");
-            create_dir_safe(&backups_dir, 0o700)?;
+            ensure_private_dir(&backups_dir)?;
             let stamp = created_at.replace(':', "");
             backups_dir.join(format!("plin-backup-{stamp}.tar.gz"))
         }
     };
-    if let Some(parent) = destination.parent() {
-        if !parent.as_os_str().is_empty() {
-            create_dir_safe(parent, 0o700)?;
-        }
-    }
+    ensure_output_parent(&destination)?;
     ensure_parent_not_symlink(&destination)?;
     ensure_regular_file_or_absent(&destination)?;
     write_file_atomic(&destination, &archive_bytes, 0o600)?;
@@ -1040,11 +1036,7 @@ pub fn restore_backup(
     // Apply config plan.
     let mut config_report = config_plan.report;
     if let Some(config) = &config_plan.write_config {
-        if let Some(parent) = config_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                create_dir_safe(parent, 0o700)?;
-            }
-        }
+        ensure_output_parent(config_path)?;
         ConfigStore::save_atomic(config_path, config)?;
         config_report.written = true;
         if let Some(snapshot_bytes) = &config_plan.write_snapshot {
@@ -1058,13 +1050,13 @@ pub fn restore_backup(
     if !feed_plan.write_files.is_empty() {
         let feed_dir = data_dir.join("feed");
         let provenance_dir = feed_dir.join("provenance");
-        create_dir_safe(&feed_dir, 0o700)?;
+        ensure_private_dir(&feed_dir)?;
         if feed_plan
             .write_files
             .iter()
             .any(|(path, _)| path.starts_with(&provenance_dir))
         {
-            create_dir_safe(&provenance_dir, 0o700)?;
+            ensure_private_dir(&provenance_dir)?;
         }
         for (path, bytes) in &feed_plan.write_files {
             write_file_atomic(path, bytes, 0o644)?;
@@ -1224,6 +1216,55 @@ mod tests {
         assert!(!fs::read_to_string(target_data_dir.join("feed/state.json"))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn backup_preserves_existing_output_modes_and_creates_private_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("cfg");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let config_path = config_dir.join("config.toml");
+        ConfigStore::save_atomic(&config_path, &Config::example()).unwrap();
+        // Existing 0755 output parent remains 0755.
+        let output_parent = dir.path().join("existing-output-755");
+        fs::create_dir(&output_parent).unwrap();
+        fs::set_permissions(&output_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = output_parent.join("manual-backup.tar.gz");
+        create_backup(&config_path, &data_dir, Some(&output)).unwrap();
+        assert_eq!(
+            fs::metadata(&output_parent).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(output.is_file());
+        // Pre-existing 0755 backups dir remains 0755.
+        let backups_dir = data_dir.join("backups");
+        fs::create_dir(&backups_dir).unwrap();
+        fs::set_permissions(&backups_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        create_backup(&config_path, &data_dir, None).unwrap();
+        assert_eq!(
+            fs::metadata(&backups_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // Fresh managed data/backups dirs are created 0700.
+        let fresh_data = dir.path().join("fresh-data");
+        let fresh = create_backup(&config_path, &fresh_data, None).unwrap();
+        assert!(fresh.path.starts_with(fresh_data.join("backups")));
+        assert_eq!(
+            fs::metadata(&fresh_data).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(fresh_data.join("backups"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 
     #[test]

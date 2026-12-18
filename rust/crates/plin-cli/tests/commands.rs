@@ -1402,7 +1402,10 @@ fn host_plan_is_read_only_and_steam_shortcut_is_non_destructive() {
     assert!(kiosk["target_path"]
         .as_str()
         .unwrap()
-        .ends_with("/autostart/plin-frontend.desktop"));
+        .ends_with("/autostart/plin-daemon.desktop"));
+    let kiosk_content = kiosk["content"].as_str().unwrap();
+    assert!(kiosk_content.contains("Exec=plind --listen-port 0"));
+    assert!(!kiosk_content.contains("--interactive"));
     assert!(actions
         .iter()
         .any(|action| action["id"] == "display-x11-layout"));
@@ -1411,7 +1414,7 @@ fn host_plan_is_read_only_and_steam_shortcut_is_non_destructive() {
     assert!(!env.config_home.join("systemd/user/plind.service").exists());
     assert!(!env
         .config_home
-        .join("autostart/plin-frontend.desktop")
+        .join("autostart/plin-daemon.desktop")
         .exists());
     assert!(!env.data_dir().join("host").exists());
     assert!(!Path::new("/etc/udev/rules.d/70-plin-pinscape-pico.rules").exists());
@@ -1426,6 +1429,25 @@ fn host_plan_is_read_only_and_steam_shortcut_is_non_destructive() {
     let headless_json = parse_json(&headless);
     assert_eq!(headless_json["session"], "x11");
     assert_eq!(headless_json["session_fallback"], true);
+
+    // Detected unsupported sessions (for example GNOME Wayland) must fail
+    // instead of being mislabeled as X11.
+    let gnome_wayland = env
+        .command()
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("WAYLAND_DISPLAY", "wayland-0")
+        .env("XDG_CURRENT_DESKTOP", "GNOME")
+        .args(["host-plan", "--json"])
+        .output()
+        .unwrap();
+    assert!(!gnome_wayland.status.success());
+    let gnome_json = parse_json(&gnome_wayland);
+    assert_eq!(gnome_json["ok"], false);
+    assert_eq!(gnome_json["error"]["kind"], "unsupported_session");
+    assert!(gnome_json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported"));
 
     let missing = env
         .command()

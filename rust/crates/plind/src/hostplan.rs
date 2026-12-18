@@ -2,10 +2,11 @@
 
 use plin_config::{resolve_table, Config, LaunchOverrides};
 use plin_core::{TableId, XdgPaths};
-use plin_display::{detect_session_from_env, generate_display_artifacts, SessionKind};
+use plin_display::{generate_display_artifacts, SessionKind};
 use serde::Serialize;
 
 use crate::error::DaemonError;
+use crate::supervisor::resolve_session_with_headless_fallback;
 
 pub const HOST_PLAN_SCHEMA: u32 = 1;
 
@@ -33,20 +34,6 @@ pub struct HostPlanReport {
     pub actions: Vec<HostPlanAction>,
     pub notes: Vec<String>,
     pub host_helper_status: &'static str,
-}
-
-fn session_from_env_or_fallback(session_override: Option<SessionKind>) -> (SessionKind, bool) {
-    match session_override {
-        Some(session) => (session, false),
-        None => {
-            let detected = detect_session_from_env();
-            if detected == SessionKind::Unknown {
-                (SessionKind::X11, true)
-            } else {
-                (detected, false)
-            }
-        }
-    }
 }
 
 /// Builds an allowlisted host integration plan from the active profile without
@@ -100,7 +87,7 @@ pub fn build_host_plan(
         .profiles
         .get(&profile_name)
         .expect("validated profile exists");
-    let (session, session_fallback) = session_from_env_or_fallback(session_override);
+    let (session, session_fallback) = resolve_session_with_headless_fallback(session_override)?;
     let display = generate_display_artifacts(&effective, session).map_err(|error| {
         DaemonError::InvalidInput {
             code: "display_plan_failed",
@@ -235,26 +222,30 @@ pub fn build_host_plan(
         applied: false,
     });
 
-    // Kiosk/autostart desktop file (user scope, draft pending packaging).
+    // Kiosk/autostart desktop file (user scope, draft pending packaging). Until
+    // the frontend package exists, autostart uses the implemented loopback
+    // daemon command rather than advertising unimplemented frontend flags.
     let session_label = session.as_str();
     let desktop = "[Desktop Entry]\n\
                     Type=Application\n\
-                    Name=Plin Frontend (Kiosk)\n\
-                    Comment=Plin virtual pinball frontend autostart\n\
-                    Exec=plin launch --interactive\n\
+                    Name=Plin Local Service (Kiosk Autostart Draft)\n\
+                    Comment=Start the Plin loopback daemon for the setup/control UI; frontend launch integration is deferred\n\
+                    Exec=plind --listen-port 0\n\
                     Terminal=false\n\
                     X-GNOME-Autostart-enabled=true\n";
     actions.push(HostPlanAction {
         id: "kiosk-autostart".to_string(),
         action: "install-kiosk-autostart".to_string(),
         target_path: config_home
-            .join("autostart/plin-frontend.desktop")
+            .join("autostart/plin-daemon.desktop")
             .to_string_lossy()
             .to_string(),
         requires_root: false,
         content: desktop.to_string(),
         notes: vec![
-            format!("Kiosk/autostart draft for session `{session_label}`; actual frontend launch integration is deferred to the frontend step."),
+            format!("Kiosk/autostart draft for session `{session_label}` uses the implemented `plind --listen-port 0` command; actual frontend launch integration is deferred to the frontend step."),
+            "Choose either the systemd user unit or this autostart entry to avoid starting two daemons; single-instance locking prevents duplicates."
+                .to_string(),
             "No root daemon or persistent privileged service is required; host helper is deferred."
                 .to_string(),
         ],
@@ -323,7 +314,15 @@ mod tests {
         assert!(actions
             .iter()
             .any(|action| action.id == "systemd-user-unit"));
-        assert!(actions.iter().any(|action| action.id == "kiosk-autostart"));
+        let kiosk = actions
+            .iter()
+            .find(|action| action.id == "kiosk-autostart")
+            .unwrap();
+        assert!(kiosk
+            .target_path
+            .ends_with("/autostart/plin-daemon.desktop"));
+        assert!(kiosk.content.contains("Exec=plind --listen-port 0"));
+        assert!(!kiosk.content.contains("--interactive"));
         assert!(actions
             .iter()
             .any(|action| action.id == "display-x11-layout"));

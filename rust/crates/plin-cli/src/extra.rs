@@ -141,6 +141,7 @@ pub fn run_launch(args: LaunchArgs) -> ExitCode {
         grace_period: Duration::from_millis(args.grace_ms),
         extra_env: Default::default(),
         redaction_secrets: Vec::new(),
+        checkpoint_hook: None,
     };
     let cancel = CancelFlag::default();
     let cancel_for_signal = cancel.clone();

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -26,7 +27,7 @@ use crate::error::DaemonError;
 use crate::events::EventBus;
 use crate::redact::RedactionContext;
 use crate::util::{
-    absolutize_clean, create_dir_safe, create_new_file, encode_hex, ensure_parent_not_symlink,
+    absolutize_clean, create_new_file, encode_hex, ensure_parent_not_symlink, ensure_private_dir,
     ensure_regular_file_or_absent, is_safe_archive_name, now_rfc3339, unique_suffix,
     validate_identifier_text, write_file_atomic,
 };
@@ -227,6 +228,27 @@ pub fn validate_launch_request(request: &LaunchRequest) -> Result<(), DaemonErro
     Ok(())
 }
 
+/// Library-only deterministic observation hook for cancellation regression
+/// tests. It is never set by the daemon API or CLI.
+#[derive(Clone)]
+pub struct LaunchCheckpointHook(Arc<dyn Fn(&str) + Send + Sync>);
+
+impl LaunchCheckpointHook {
+    pub fn new(function: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(function))
+    }
+
+    fn call(&self, checkpoint: &str) {
+        (self.0)(checkpoint);
+    }
+}
+
+impl fmt::Debug for LaunchCheckpointHook {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("LaunchCheckpointHook")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LaunchContext {
     pub config_path: PathBuf,
@@ -237,6 +259,9 @@ pub struct LaunchContext {
     /// adapter hints; production CLI leaves this empty).
     pub extra_env: BTreeMap<String, String>,
     pub redaction_secrets: Vec<String>,
+    /// Library-only test hook invoked at early state checkpoints.
+    #[doc(hidden)]
+    pub checkpoint_hook: Option<LaunchCheckpointHook>,
 }
 
 impl LaunchContext {
@@ -248,6 +273,13 @@ impl LaunchContext {
             grace_period: DEFAULT_GRACE_PERIOD,
             extra_env: BTreeMap::new(),
             redaction_secrets: Vec::new(),
+            checkpoint_hook: None,
+        }
+    }
+
+    fn checkpoint(&self, name: &str) {
+        if let Some(hook) = &self.checkpoint_hook {
+            hook.call(name);
         }
     }
 }
@@ -487,7 +519,7 @@ fn preflight(
         }
     };
 
-    let (session, session_fallback) = resolve_launch_session(context.session);
+    let (session, session_fallback) = resolve_session_with_headless_fallback(context.session)?;
     let table_overrides = config
         .profiles
         .get(&profile)
@@ -514,20 +546,9 @@ fn preflight(
     })
 }
 
-/// Resolves the session used for generated display artifacts. When no display
-/// environment hints are present at all (headless CI/ssh with fake VPX), the
-/// supervisor uses the Tier 1 X11 layout and records `session_fallback`; a
-/// detected but unsupported session (for example GNOME Wayland) still fails
-/// with an actionable error.
-fn resolve_launch_session(override_session: Option<SessionKind>) -> (SessionKind, bool) {
-    if let Some(session) = override_session {
-        return (session, false);
-    }
-    let detected = detect_session_from_env();
-    if detected != SessionKind::Unknown {
-        return (detected, false);
-    }
-    let has_any_hint = [
+/// Returns true when any recognized display/session environment hint is set.
+pub(crate) fn has_display_env_hints() -> bool {
+    [
         "DISPLAY",
         "WAYLAND_DISPLAY",
         "XDG_SESSION_TYPE",
@@ -541,12 +562,32 @@ fn resolve_launch_session(override_session: Option<SessionKind>) -> (SessionKind
         std::env::var_os(key)
             .map(|value| !value.is_empty())
             .unwrap_or(false)
-    });
-    if has_any_hint {
-        (SessionKind::Unknown, false)
-    } else {
-        (SessionKind::X11, true)
+    })
+}
+
+/// Resolves the session used for display artifacts and host plans.
+///
+/// When no display environment hints are present at all (headless CI/ssh with
+/// fake VPX), the Tier 1 X11 layout is used and `session_fallback = true`. A
+/// detected but unsupported session (for example GNOME Wayland) still fails
+/// with an actionable error instead of being mislabeled as X11.
+pub(crate) fn resolve_session_with_headless_fallback(
+    override_session: Option<SessionKind>,
+) -> Result<(SessionKind, bool), DaemonError> {
+    if let Some(session) = override_session {
+        return Ok((session, false));
     }
+    let detected = detect_session_from_env();
+    if detected != SessionKind::Unknown {
+        return Ok((detected, false));
+    }
+    if !has_display_env_hints() {
+        return Ok((SessionKind::X11, true));
+    }
+    Err(DaemonError::InvalidInput {
+        code: "unsupported_session",
+        message: "detected display session/compositor is unsupported (for example GNOME Wayland or a multi-display gamescope session); use X11 or a supported Tier 1/Tier 2 session (KWin single/validated multi-display, Hyprland, Sway, or single-display Gamescope) and do not claim unsupported placement".to_string(),
+    })
 }
 
 struct StagingGuard {
@@ -596,7 +637,7 @@ fn prepare_artifacts(
     let adapter = select_adapter(&prepared.adapter_id)?;
     let session = prepared.session;
     let generated_root = data_dir.join("generated");
-    create_dir_safe(&generated_root, 0o700)?;
+    ensure_private_dir(&generated_root)?;
     let final_dir = generated_root.join(launch_id);
     ensure_regular_file_or_absent(&final_dir)?;
     let staging_dir = generated_root.join(format!(".{launch_id}.tmp"));
@@ -606,7 +647,7 @@ fn prepare_artifacts(
             staging_dir.display()
         )));
     }
-    create_dir_safe(&staging_dir, 0o700)?;
+    ensure_private_dir(&staging_dir)?;
     let mut guard = StagingGuard::new(staging_dir.clone());
 
     let runtime_ini_text = adapter.generate_runtime_ini(&prepared.effective)?;
@@ -893,6 +934,50 @@ fn fail_early<F>(
     transition(report, LaunchState::Failed, observer);
 }
 
+fn early_cancel_if_requested<F>(
+    data_dir: &Path,
+    report: &mut LaunchReport,
+    cancel: &CancelFlag,
+    observer: &mut F,
+) -> Option<LaunchReport>
+where
+    F: FnMut(LaunchProgress),
+{
+    if cancel.is_cancelled() {
+        Some(finish_cancelled_early(data_dir, report, cancel, observer))
+    } else {
+        report.cancel_requested = cancel.is_cancelled();
+        None
+    }
+}
+
+fn finish_cancelled_early<F>(
+    data_dir: &Path,
+    report: &mut LaunchReport,
+    cancel: &CancelFlag,
+    observer: &mut F,
+) -> LaunchReport
+where
+    F: FnMut(LaunchProgress),
+{
+    report.cancel_requested = true;
+    report.cancelled = true;
+    report.timed_out = false;
+    report.success = false;
+    report.error_summary = Some("launch cancelled by request".to_string());
+    if report.finished_at.is_none() {
+        report.finished_at = Some(now_rfc3339());
+    }
+    if report.state != LaunchState::Cleanup {
+        transition(report, LaunchState::Cleanup, observer);
+    }
+    transition(report, LaunchState::Cancelled, observer);
+    persist_report(data_dir, report);
+    cancel.mark_finished();
+    observer(LaunchProgress::Completed(report.clone()));
+    report.clone()
+}
+
 fn build_redaction(context: &LaunchContext) -> RedactionContext {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     RedactionContext::for_paths(
@@ -946,8 +1031,8 @@ fn persist_report(data_dir: &Path, report: &mut LaunchReport) {
     let report_path = launches_dir.join(format!("{}.report.json", report.launch_id));
     report.report_path = Some(report_path.clone());
     let persist = || -> Result<(), DaemonError> {
-        create_dir_safe(&logs_dir, 0o700)?;
-        create_dir_safe(&launches_dir, 0o700)?;
+        ensure_private_dir(&logs_dir)?;
+        ensure_private_dir(&launches_dir)?;
         let mut bytes = serde_json::to_vec_pretty(report)?;
         bytes.push(b'\n');
         write_file_atomic(&report_path, &bytes, 0o600)?;
@@ -1024,7 +1109,12 @@ where
         return report;
     }
 
+    report.cancel_requested = cancel.is_cancelled();
     transition(&mut report, LaunchState::Preflight, &mut observer);
+    normalized_context.checkpoint("preflight");
+    if let Some(report) = early_cancel_if_requested(&data_dir, &mut report, cancel, &mut observer) {
+        return report;
+    }
     let prepared = match preflight(&normalized_context, request, &mut report) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -1036,8 +1126,16 @@ where
             return report;
         }
     };
+    if let Some(report) = early_cancel_if_requested(&data_dir, &mut report, cancel, &mut observer) {
+        return report;
+    }
 
+    report.cancel_requested = cancel.is_cancelled();
     transition(&mut report, LaunchState::Prepare, &mut observer);
+    normalized_context.checkpoint("prepare");
+    if let Some(report) = early_cancel_if_requested(&data_dir, &mut report, cancel, &mut observer) {
+        return report;
+    }
     let artifacts = match prepare_artifacts(&normalized_context, launch_id, &mut report, &prepared)
     {
         Ok(artifacts) => artifacts,
@@ -1053,8 +1151,17 @@ where
 
     report.argv = artifacts.argv_report.clone();
     report.env_redacted = artifacts.env_redacted.clone();
+    normalized_context.checkpoint("after_prepare");
+    if let Some(report) = early_cancel_if_requested(&data_dir, &mut report, cancel, &mut observer) {
+        return report;
+    }
 
+    report.cancel_requested = cancel.is_cancelled();
     transition(&mut report, LaunchState::Launch, &mut observer);
+    normalized_context.checkpoint("launch");
+    if let Some(report) = early_cancel_if_requested(&data_dir, &mut report, cancel, &mut observer) {
+        return report;
+    }
 
     let launch_logs_dir = data_dir.join("logs").join("launches");
     let (stdout_path, stdout_file) = match prepare_launch_log(&launch_logs_dir, launch_id, "stdout")
@@ -1092,6 +1199,10 @@ where
     command.stderr(Stdio::from(stderr_file));
     command.current_dir(&artifacts.generated_dir);
     command.process_group(0);
+    normalized_context.checkpoint("before_spawn");
+    if let Some(report) = early_cancel_if_requested(&data_dir, &mut report, cancel, &mut observer) {
+        return report;
+    }
 
     let child = match command.spawn() {
         Ok(child) => child,
@@ -1120,6 +1231,7 @@ where
         grace: normalized_context.grace_period,
     };
 
+    report.cancel_requested = cancel.is_cancelled();
     transition(&mut report, LaunchState::Running, &mut observer);
 
     let deadline = request
@@ -1247,7 +1359,7 @@ fn prepare_launch_log(
     launch_id: &str,
     stream: &str,
 ) -> Result<(PathBuf, fs::File), DaemonError> {
-    create_dir_safe(launches_dir, 0o700)?;
+    ensure_private_dir(launches_dir)?;
     let path = launches_dir.join(format!("{launch_id}.{stream}.log"));
     let file = create_new_file(&path, 0o600)?;
     Ok((path, file))
@@ -1678,6 +1790,7 @@ fn launch_event_data(report: &LaunchReport) -> Value {
         "state_code": report.state.as_str(),
         "success": report.success,
         "cancelled": report.cancelled,
+        "cancel_requested": report.cancel_requested,
         "timed_out": report.timed_out,
         "table_id": report.table_id,
         "table_path": report.table_path,
@@ -1736,6 +1849,7 @@ pub fn launch_context_for(
         grace_period,
         extra_env,
         redaction_secrets: Vec::new(),
+        checkpoint_hook: None,
     }
 }
 
@@ -2062,6 +2176,20 @@ mod tests {
         assert_eq!(accepted.state, LaunchState::Preflight);
         let busy = supervisor.start(request.clone()).unwrap_err();
         assert!(matches!(busy, DaemonError::Conflict { .. }));
+        // Wait for the running state so this exercises the RUNNING cancellation
+        // path and its full state-event ordering.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if supervisor
+                .list()
+                .active
+                .as_ref()
+                .is_some_and(|active| active.state == LaunchState::Running)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         let cancel = supervisor.cancel(Some(&accepted.launch_id)).unwrap();
         assert!(cancel.cancel_requested);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2105,5 +2233,203 @@ mod tests {
         let report = supervisor.get(&accepted.launch_id).unwrap().unwrap();
         assert_eq!(report.state, LaunchState::Cancelled);
         let _ = dir;
+    }
+
+    #[test]
+    fn early_cancellation_aborts_before_spawn_at_every_checkpoint() {
+        let cases: [(&str, Vec<LaunchState>); 5] = [
+            (
+                "preflight",
+                vec![
+                    LaunchState::Preflight,
+                    LaunchState::Cleanup,
+                    LaunchState::Cancelled,
+                ],
+            ),
+            (
+                "prepare",
+                vec![
+                    LaunchState::Preflight,
+                    LaunchState::Prepare,
+                    LaunchState::Cleanup,
+                    LaunchState::Cancelled,
+                ],
+            ),
+            (
+                "after_prepare",
+                vec![
+                    LaunchState::Preflight,
+                    LaunchState::Prepare,
+                    LaunchState::Cleanup,
+                    LaunchState::Cancelled,
+                ],
+            ),
+            (
+                "launch",
+                vec![
+                    LaunchState::Preflight,
+                    LaunchState::Prepare,
+                    LaunchState::Launch,
+                    LaunchState::Cleanup,
+                    LaunchState::Cancelled,
+                ],
+            ),
+            (
+                "before_spawn",
+                vec![
+                    LaunchState::Preflight,
+                    LaunchState::Prepare,
+                    LaunchState::Launch,
+                    LaunchState::Cleanup,
+                    LaunchState::Cancelled,
+                ],
+            ),
+        ];
+        for (target, expected_states) in cases {
+            let (dir, mut context, table) = setup();
+            let fake_log = dir.path().join(format!("fake-{target}.json"));
+            context.extra_env.insert(
+                "FAKE_VPX_LOG".to_string(),
+                fake_log.to_string_lossy().to_string(),
+            );
+            context
+                .extra_env
+                .insert("FAKE_VPX_MODE".to_string(), "normal".to_string());
+            let cancel = CancelFlag::default();
+            let hook_cancel = cancel.clone();
+            let target_name = target.to_string();
+            context.checkpoint_hook = Some(LaunchCheckpointHook::new(move |name| {
+                if name == target_name {
+                    hook_cancel.request();
+                }
+            }));
+            let mut observed_states = Vec::new();
+            let mut observed_cancel_flags = Vec::new();
+            let report = execute_launch(
+                &context,
+                &format!("launch-early-cancel-{target}"),
+                &request(&table, &fixture_vpx(), None),
+                &cancel,
+                |progress| {
+                    if let LaunchProgress::State(state, snapshot) = progress {
+                        observed_states.push(state);
+                        observed_cancel_flags.push(snapshot.cancel_requested);
+                    }
+                },
+            );
+            assert_eq!(
+                report.state,
+                LaunchState::Cancelled,
+                "{target}: {:?}",
+                report.error_summary
+            );
+            assert!(report.cancelled, "{target}");
+            assert!(report.cancel_requested, "{target}");
+            assert!(!report.success, "{target}");
+            assert!(!report.timed_out, "{target}");
+            assert!(report.pid.is_none(), "{target}");
+            assert!(report.pgid.is_none(), "{target}");
+            assert!(report.exit_code.is_none(), "{target}");
+            assert!(report.signal.is_none(), "{target}");
+            assert!(
+                !fake_log.exists(),
+                "{target} spawned the engine wrapper/log before cancellation"
+            );
+            let transition_states: Vec<LaunchState> =
+                report.transitions.iter().map(|entry| entry.state).collect();
+            assert_eq!(transition_states, expected_states, "{target}");
+            assert_eq!(observed_states, expected_states, "{target}");
+            let tail = observed_cancel_flags.len() - 2;
+            assert!(
+                observed_cancel_flags[tail..].iter().all(|flag| *flag),
+                "{target} progress did not propagate cancel_requested: {observed_cancel_flags:?}"
+            );
+            assert!(report
+                .error_summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("cancelled"));
+            assert!(report.report_path.as_ref().unwrap().is_file());
+        }
+    }
+
+    #[test]
+    fn immediate_cancel_during_preflight_releases_supervisor_active_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let (dir, mut context, table) = setup();
+        let fake_log = dir.path().join("fake-supervisor-cancel.json");
+        context.extra_env.insert(
+            "FAKE_VPX_LOG".to_string(),
+            fake_log.to_string_lossy().to_string(),
+        );
+        let reached = Arc::new(AtomicBool::new(false));
+        let proceed = Arc::new(AtomicBool::new(false));
+        let reached_hook = reached.clone();
+        let proceed_hook = proceed.clone();
+        context.checkpoint_hook = Some(LaunchCheckpointHook::new(move |name| {
+            if name == "preflight" {
+                reached_hook.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !proceed_hook.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }));
+        let supervisor = Supervisor::new(context, EventBus::new());
+        let launch_request = request(&table, &fixture_vpx(), None);
+        let accepted = supervisor.start(launch_request.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !reached.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            reached.load(Ordering::SeqCst),
+            "worker never reached preflight checkpoint"
+        );
+        let cancel = supervisor.cancel(Some(&accepted.launch_id)).unwrap();
+        assert!(cancel.cancel_requested);
+        proceed.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while supervisor.list().active.is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            supervisor.list().active.is_none(),
+            "active lock was not released after early cancellation"
+        );
+        let report = supervisor
+            .get(&accepted.launch_id)
+            .unwrap()
+            .expect("cancelled report");
+        assert_eq!(report.state, LaunchState::Cancelled);
+        assert!(report.cancelled);
+        assert!(report.cancel_requested);
+        assert!(report.pid.is_none());
+        assert!(
+            !fake_log.exists(),
+            "early-cancelled launch spawned the engine"
+        );
+        assert_eq!(supervisor.list().history.len(), 1);
+
+        // The same supervisor accepts a subsequent launch.
+        let second = supervisor.start(launch_request).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut second_report = None;
+        while Instant::now() < deadline {
+            if let Some(report) = supervisor.get(&second.launch_id).unwrap() {
+                if report.state.is_terminal() {
+                    second_report = Some(report);
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let second_report = second_report.expect("second launch did not finish");
+        assert_eq!(second_report.state, LaunchState::Return);
+        assert!(second_report.success);
+        assert_eq!(supervisor.list().history.len(), 2);
+        supervisor.shutdown();
     }
 }
