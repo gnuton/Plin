@@ -1,0 +1,23 @@
+[package]
+name = "plin-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Plin command-line interface"
+default-run = "plin"
+
+[[bin]]
+name = "plin"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+plin-config = { path = "../plin-config" }
+plin-core = { path = "../plin-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

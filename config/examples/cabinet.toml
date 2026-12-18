@@ -1,0 +1,71 @@
+# Example schema-1 Plin machine configuration (walking skeleton fixture).
+# This is a synthetic cabinet fixture; EDID fingerprints are example SHA-256 values.
+
+schema = 1
+
+[runtime]
+id = "vpx-10.9.0-7328-plin.1"
+adapter = "vpx109"
+
+[preferences]
+default_profile = "cabinet"
+require_scale_1 = true
+telemetry = false
+
+[profiles.cabinet]
+match_displays = [
+  "edid:sha256:eba8cb543fd889225926a1c4bc72c674e259e49f135bce1c106baf3a5586208a",
+  "edid:sha256:765ef17b0934b5f93b2706126df59a5332f120def7299b28a1cf2e02fa3820ef",
+  "edid:sha256:1794aa4576dabcdd267fde7041f17355390647212fa80b360ee546992436d07d",
+]
+
+[[profiles.cabinet.displays]]
+id = "edid:sha256:eba8cb543fd889225926a1c4bc72c674e259e49f135bce1c106baf3a5586208a"
+connector_hint = "DP-1"
+role = "playfield"
+mode = { width = 1080, height = 1920, refresh = 120, depth = 32 }
+fullscreen = "borderless"
+scale = 1.0
+os_rotation = "normal"
+render_rotation = 90
+
+[[profiles.cabinet.displays]]
+id = "edid:sha256:765ef17b0934b5f93b2706126df59a5332f120def7299b28a1cf2e02fa3820ef"
+connector_hint = "HDMI-A-1"
+role = "backglass"
+mode = { width = 1920, height = 1080, refresh = 60, depth = 32 }
+fullscreen = "borderless"
+output_mode = "floating"
+
+[[profiles.cabinet.displays]]
+id = "edid:sha256:1794aa4576dabcdd267fde7041f17355390647212fa80b360ee546992436d07d"
+role = "dmd"
+mode = { width = 1024, height = 768, refresh = 60, depth = 32 }
+fullscreen = "windowed"
+output_mode = "floating"
+rect = { x = 148, y = 64, width = 728, height = 640 }
+scale = 1.0
+
+[profiles.cabinet.audio]
+playfield_sink = "alsa_output.usb-xxx.analog-surround-71"
+backglass_sink = "alsa_output.usb-xxx.analog-surround-71"
+playfield_mode = "ssf"
+haptic_sink = ""
+volume = { playfield = 100, backglass = 100, haptic = 100 }
+
+[profiles.cabinet.input]
+controller_profile = "standard-gamepad"
+use_steam_input = false
+
+[profiles.cabinet.dof]
+enabled = false
+config_dir = "$XDG_DATA_HOME/VPinballX/10.9/directoutputconfig"
+safety_all_off_on_exit = true
+
+# Sparse per-table machine deltas, keyed by VPinFE stable table ID.
+[profiles.cabinet.tables."vps:1234"]
+dmd = { rect = { x = 200, y = 100, width = 624, height = 480 }, rotation = 0 }
+audio = { backglass_volume = 85 }
+pup = { option_dir = "PuP-Pack_Options/Option 2 - FullDMD on Backglass" }
+view = { render_rotation = 90 }
+compatibility = { disable_b2s = true }
