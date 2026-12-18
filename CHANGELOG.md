@@ -54,6 +54,9 @@ RG-0, or RG-1, and it is not yet a playable bundle.
 
 ### Notes
 
+- Release output directories reject stale/unexpected entries and file/symlink
+  `--out` paths without deleting unrelated files; `package-loop.sh` enforces
+  the five-name output allowlist and exact `SHA256SUMS` contents.
 - Preliminary legal artifacts are explicitly marked walking-skeleton pending
   VG-6/AC-10 and are not a completed legal audit. Unknown/transitive
   dependencies are marked `NOASSERTION` / see upstream.

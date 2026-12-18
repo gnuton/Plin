@@ -175,6 +175,17 @@ bash scripts/ci/package-loop.sh --out dist
 bash scripts/ci/package-loop.sh --out dist --skip-build
 ```
 
+Output-directory contract: `--out` may be nonexistent, empty, or contain only
+the exact five current-version artifact names from a previous run
+(`plin-<version>-linux-x86_64.tar.gz`, `plin_<debian-version>_amd64.deb`,
+`plin-web-<version>.tar.gz`, `release-manifest.json`, `SHA256SUMS`). A file or
+symlink at `--out`, or any other/stale entry, is rejected with a clear error
+and preserved; unrelated files are never deleted. `package-loop.sh` enforces
+the same entry allowlist in build and `--skip-build` modes, requires
+`SHA256SUMS` to contain exactly the four expected artifact lines (no
+missing/extra/duplicate entries), and supports re-running on an existing valid
+output directory.
+
 Artifacts written under `dist/` (gitignored; version derived from
 `rust/Cargo.toml`; current workspace version `0.1.0-alpha.1` maps to Debian
 version `0.1.0~alpha.1-1`):

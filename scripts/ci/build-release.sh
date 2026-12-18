@@ -46,14 +46,6 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if [[ "${OUT_ARG}" != /* ]]; then
-  OUT="${REPO_ROOT}/${OUT_ARG}"
-else
-  OUT="${OUT_ARG}"
-fi
-mkdir -p "${OUT}"
-OUT="$(cd -- "${OUT}" && pwd)"
-
 die() {
   echo "error: $*" >&2
   exit 1
@@ -63,24 +55,17 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "$1 is required for build-release.sh"
 }
 
-for cmd in cargo node pnpm python3 tar gzip sha256sum dpkg-deb install find sort objdump readelf; do
-  case "${cmd}" in
-    objdump|readelf)
-      if ! command -v objdump >/dev/null 2>&1 && ! command -v readelf >/dev/null 2>&1; then
-        die "objdump or readelf is required to compute Debian libc dependency"
-      fi
-      ;;
-    *)
-      require_cmd "${cmd}"
-      ;;
-  esac
+if [[ "${OUT_ARG}" != /* ]]; then
+  OUT="${REPO_ROOT}/${OUT_ARG}"
+else
+  OUT="${OUT_ARG}"
+fi
+while [ "${OUT}" != "/" ] && [[ "${OUT}" == */ ]]; do
+  OUT="${OUT%/}"
 done
+[ -n "${OUT}" ] || die "--out directory must not be empty"
 
-for required_file in rust/Cargo.toml rust/Cargo.lock web/package.json web/pnpm-lock.yaml \
-  packaging/systemd/plin.service README.md CHANGELOG.md CONTRIBUTING.md LICENSE NOTICE \
-  legal/license-inventory.json; do
-  [ -f "${required_file}" ] || die "required input missing: ${required_file}"
-done
+require_cmd python3
 
 VERSION="$(python3 - <<'PY'
 import tomllib
@@ -111,6 +96,75 @@ PY
 if ! [[ "${DEBIAN_VERSION}" =~ ^[0-9A-Za-z.+~-]+$ ]]; then
   die "derived Debian version is invalid: ${DEBIAN_VERSION}"
 fi
+
+TARBALL_NAME="plin-${VERSION}-linux-x86_64.tar.gz"
+DEB_NAME="plin_${DEBIAN_VERSION}_amd64.deb"
+WEB_NAME="plin-web-${VERSION}.tar.gz"
+
+# Output-directory contract:
+# - OUT may be missing or an existing regular directory.
+# - A file or symlink at OUT is rejected.
+# - An existing OUT may contain only the exact five current-version artifact
+#   names below (regular files). Any other entry is an error and is preserved;
+#   unrelated files are never deleted.
+# - New artifacts are staged separately and swapped in only after the whole
+#   build succeeds.
+validate_out_dir() {
+  local dir="$1" entry name
+  local -a unexpected=()
+  if [ -L "${dir}" ]; then
+    die "output path must not be a symlink: ${dir}; pass a regular directory path or remove the symlink manually"
+  fi
+  if [ -e "${dir}" ] && [ ! -d "${dir}" ]; then
+    die "output path exists and is not a directory: ${dir}; choose an empty directory or remove the file manually"
+  fi
+  if [ -d "${dir}" ]; then
+    while IFS= read -r -d '' entry; do
+      name="$(basename -- "${entry}")"
+      case "${name}" in
+        "${TARBALL_NAME}"|"${DEB_NAME}"|"${WEB_NAME}"|"release-manifest.json"|"SHA256SUMS")
+          if [ -L "${entry}" ] || [ ! -f "${entry}" ]; then
+            die "output directory ${dir} contains a non-regular or symlink entry named '${name}': ${entry}; remove it manually"
+          fi
+          ;;
+        *)
+          unexpected+=("${name}")
+          ;;
+      esac
+    done < <(find "${dir}" -mindepth 1 -maxdepth 1 -print0)
+    if [ "${#unexpected[@]}" -gt 0 ]; then
+      die "output directory ${dir} contains unexpected/stale entries: ${unexpected[*]}. Expected only current-version artifacts (${TARBALL_NAME}, ${DEB_NAME}, ${WEB_NAME}, release-manifest.json, SHA256SUMS); move/remove them manually or choose another --out directory"
+    fi
+  fi
+}
+
+validate_out_dir "${OUT}"
+
+OUT_PARENT="$(dirname -- "${OUT}")"
+OUT_BASE="$(basename -- "${OUT}")"
+mkdir -p "${OUT_PARENT}"
+OUT_PARENT="$(cd -- "${OUT_PARENT}" && pwd)"
+OUT="${OUT_PARENT}/${OUT_BASE}"
+validate_out_dir "${OUT}"
+
+for cmd in cargo node pnpm tar gzip sha256sum dpkg-deb install find sort objdump readelf; do
+  case "${cmd}" in
+    objdump|readelf)
+      if ! command -v objdump >/dev/null 2>&1 && ! command -v readelf >/dev/null 2>&1; then
+        die "objdump or readelf is required to compute Debian libc dependency"
+      fi
+      ;;
+    *)
+      require_cmd "${cmd}"
+      ;;
+  esac
+done
+
+for required_file in rust/Cargo.toml rust/Cargo.lock web/package.json web/pnpm-lock.yaml \
+  packaging/systemd/plin.service README.md CHANGELOG.md CONTRIBUTING.md LICENSE NOTICE \
+  legal/license-inventory.json; do
+  [ -f "${required_file}" ] || die "required input missing: ${required_file}"
+done
 
 if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
   EPOCH="${SOURCE_DATE_EPOCH}"
@@ -170,11 +224,18 @@ for legal_file in NOTICES.txt SBOM.json license-inventory.json; do
   [ -f "${REPO_ROOT}/legal/${legal_file}" ] || die "missing generated legal artifact: legal/${legal_file}"
 done
 
-TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/plin-build-release.XXXXXX")"
+TMP_WORK=""
+STAGE_OUT=""
+BACKUP_OUT=""
 cleanup() {
-  rm -rf "${TMP_WORK}"
+  [ -z "${TMP_WORK}" ] || rm -rf "${TMP_WORK}"
+  [ -z "${STAGE_OUT}" ] || rm -rf "${STAGE_OUT}"
+  [ -z "${BACKUP_OUT}" ] || rm -rf "${BACKUP_OUT}"
 }
 trap cleanup EXIT
+
+TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/plin-build-release.XXXXXX")"
+STAGE_OUT="$(mktemp -d "${OUT_PARENT}/.plin-release-new.XXXXXX")"
 
 STAGE_PORTABLE="${TMP_WORK}/portable"
 STAGE_DEB="${TMP_WORK}/deb"
@@ -328,12 +389,11 @@ touch_epoch "${STAGE_PORTABLE}"
 touch_epoch "${STAGE_WEB}"
 touch_epoch "${STAGE_DEB}"
 
-TARBALL_NAME="plin-${VERSION}-linux-x86_64.tar.gz"
-DEB_NAME="plin_${DEBIAN_VERSION}_amd64.deb"
-WEB_NAME="plin-web-${VERSION}.tar.gz"
-TARBALL_PATH="${OUT}/${TARBALL_NAME}"
-DEB_PATH="${OUT}/${DEB_NAME}"
-WEB_PATH="${OUT}/${WEB_NAME}"
+TARBALL_PATH="${STAGE_OUT}/${TARBALL_NAME}"
+DEB_PATH="${STAGE_OUT}/${DEB_NAME}"
+WEB_PATH="${STAGE_OUT}/${WEB_NAME}"
+MANIFEST_PATH="${STAGE_OUT}/release-manifest.json"
+SUMS_PATH="${STAGE_OUT}/SHA256SUMS"
 
 make_tar_gz "${TARBALL_PATH}" "${STAGE_PORTABLE}" bin lib share
 
@@ -346,7 +406,7 @@ make_tar_gz "${WEB_PATH}" "${STAGE_WEB}" "${web_entries[@]}"
 dpkg-deb --build --root-owner-group "${STAGE_DEB}" "${DEB_PATH}" >/dev/null
 chmod 0644 "${TARBALL_PATH}" "${DEB_PATH}" "${WEB_PATH}"
 
-python3 - "${OUT}" "${TARBALL_NAME}" "${DEB_NAME}" "${WEB_NAME}" \
+python3 - "${STAGE_OUT}" "${TARBALL_NAME}" "${DEB_NAME}" "${WEB_NAME}" \
   "${VERSION}" "${DEBIAN_VERSION}" "${COMMIT}" "${EPOCH}" "${MAX_GLIBC}" <<'PY'
 import hashlib
 import json
@@ -409,14 +469,72 @@ manifest = {
     newline="\n",
 )
 PY
-chmod 0644 "${OUT}/release-manifest.json"
+chmod 0644 "${MANIFEST_PATH}"
 
 (
-  cd "${OUT}"
+  cd "${STAGE_OUT}"
   sha256sum "${TARBALL_NAME}" "${DEB_NAME}" "${WEB_NAME}" "release-manifest.json" \
     | LC_ALL=C sort -k2 > SHA256SUMS
 )
-chmod 0644 "${OUT}/SHA256SUMS"
+chmod 0644 "${SUMS_PATH}"
+
+# Publish the staged five-file set only after every artifact and checksum was
+# produced successfully. Existing current-version artifacts are moved aside
+# first and restored if publishing fails, so failures do not leave a mixed
+# old/new or partial set in OUT.
+publish_staged_artifacts() {
+  local -a names=("${TARBALL_NAME}" "${DEB_NAME}" "${WEB_NAME}" "release-manifest.json" "SHA256SUMS")
+  local -a moved_old=() moved_new=()
+  local name
+
+  validate_out_dir "${OUT}"
+
+  if [ ! -d "${OUT}" ]; then
+    mkdir -p "${OUT}"
+    for name in "${names[@]}"; do
+      if ! mv "${STAGE_OUT}/${name}" "${OUT}/${name}"; then
+        for moved in "${moved_new[@]}"; do
+          rm -f "${OUT}/${moved}"
+        done
+        rmdir "${OUT}" 2>/dev/null || true
+        die "failed to publish artifacts into ${OUT}"
+      fi
+      moved_new+=("${name}")
+    done
+  else
+    BACKUP_OUT="$(mktemp -d "${OUT_PARENT}/.plin-release-old.XXXXXX")"
+    for name in "${names[@]}"; do
+      if [ -e "${OUT}/${name}" ]; then
+        if ! mv "${OUT}/${name}" "${BACKUP_OUT}/${name}"; then
+          for moved in "${moved_old[@]}"; do
+            mv "${BACKUP_OUT}/${moved}" "${OUT}/${moved}"
+          done
+          die "failed to move existing artifacts aside in ${OUT}; previous artifacts restored"
+        fi
+        moved_old+=("${name}")
+      fi
+    done
+    for name in "${names[@]}"; do
+      if ! mv "${STAGE_OUT}/${name}" "${OUT}/${name}"; then
+        for moved in "${moved_new[@]}"; do
+          rm -f "${OUT}/${moved}"
+        done
+        for moved in "${moved_old[@]}"; do
+          mv "${BACKUP_OUT}/${moved}" "${OUT}/${moved}"
+        done
+        die "failed to install new artifacts into ${OUT}; previous artifacts restored"
+      fi
+      moved_new+=("${name}")
+    done
+    rm -rf "${BACKUP_OUT}"
+    BACKUP_OUT=""
+  fi
+
+  rm -rf "${STAGE_OUT}"
+  STAGE_OUT=""
+}
+
+publish_staged_artifacts
 
 echo "build-release: artifacts in ${OUT}"
 for artifact in "${TARBALL_NAME}" "${DEB_NAME}" "${WEB_NAME}" "release-manifest.json" "SHA256SUMS"; do

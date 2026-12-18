@@ -57,19 +57,13 @@ if [[ "${OUT_ARG}" != /* ]]; then
 else
   OUT="${OUT_ARG}"
 fi
-
-if [ "${SKIP_BUILD}" -eq 0 ]; then
-  bash "${SCRIPT_DIR}/build-release.sh" --out "${OUT}"
-else
-  [ -d "${OUT}" ] || { echo "error: --skip-build output directory does not exist: ${OUT}" >&2; exit 1; }
+while [ "${OUT}" != "/" ] && [[ "${OUT}" == */ ]]; do
+  OUT="${OUT%/}"
+done
+if [ -z "${OUT}" ]; then
+  echo "error: --out directory must not be empty" >&2
+  exit 2
 fi
-OUT="$(cd -- "${OUT}" && pwd)"
-
-TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/plin-package-loop.XXXXXX")"
-cleanup() {
-  rm -rf "${TMP_WORK}"
-}
-trap cleanup EXIT
 
 for cmd in python3 tar gzip sha256sum dpkg-deb stat find; do
   command -v "${cmd}" >/dev/null 2>&1 || { echo "error: ${cmd} is required for package-loop.sh" >&2; exit 1; }
@@ -100,11 +94,6 @@ PY
 TARBALL_NAME="plin-${VERSION}-linux-x86_64.tar.gz"
 DEB_NAME="plin_${DEBIAN_VERSION}_amd64.deb"
 WEB_NAME="plin-web-${VERSION}.tar.gz"
-TARBALL_PATH="${OUT}/${TARBALL_NAME}"
-DEB_PATH="${OUT}/${DEB_NAME}"
-WEB_PATH="${OUT}/${WEB_NAME}"
-MANIFEST_PATH="${OUT}/release-manifest.json"
-SUMS_PATH="${OUT}/SHA256SUMS"
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -120,10 +109,80 @@ fail() {
   printf 'FAIL [%s] %s\n' "${CURRENT_LABEL}" "$*" >&2
 }
 
+abort_failed() {
+  echo "package-loop: FAILED (${PASS_COUNT} passed, ${FAIL_COUNT} failed)" >&2
+  exit 1
+}
+
 section() {
   CURRENT_LABEL="$1"
   printf '\n== %s ==\n' "$1"
 }
+
+# Output directory contract: OUT must be a regular directory (or be missing in
+# build mode) and contain no entries other than the five exact current-version
+# artifact names. Never delete or ignore unrelated/stale files.
+validate_out_entries() {
+  local require_existing="$1"
+  local entry name
+  local -a unexpected=()
+  if [ -L "${OUT}" ]; then
+    fail "output path must not be a symlink: ${OUT}"
+    return 1
+  fi
+  if [ ! -e "${OUT}" ]; then
+    if [ "${require_existing}" = "1" ]; then
+      fail "output directory does not exist: ${OUT}"
+      return 1
+    fi
+    return 0
+  fi
+  if [ ! -d "${OUT}" ]; then
+    fail "output path exists and is not a directory: ${OUT}"
+    return 1
+  fi
+  while IFS= read -r -d '' entry; do
+    name="$(basename -- "${entry}")"
+    case "${name}" in
+      "${TARBALL_NAME}"|"${DEB_NAME}"|"${WEB_NAME}"|"release-manifest.json"|"SHA256SUMS")
+        if [ -L "${entry}" ] || [ ! -f "${entry}" ]; then
+          fail "output directory ${OUT} contains a non-regular or symlink entry named '${name}': ${entry}"
+          return 1
+        fi
+        ;;
+      *)
+        unexpected+=("${name}")
+        ;;
+    esac
+  done < <(find "${OUT}" -mindepth 1 -maxdepth 1 -print0)
+  if [ "${#unexpected[@]}" -gt 0 ]; then
+    fail "output directory ${OUT} contains unexpected/stale entries: ${unexpected[*]}; expected only current-version artifacts (${TARBALL_NAME}, ${DEB_NAME}, ${WEB_NAME}, release-manifest.json, SHA256SUMS)"
+    return 1
+  fi
+  return 0
+}
+
+if [ "${SKIP_BUILD}" -eq 0 ]; then
+  validate_out_entries 0 || abort_failed
+  bash "${SCRIPT_DIR}/build-release.sh" --out "${OUT}"
+  validate_out_entries 1 || abort_failed
+else
+  validate_out_entries 1 || abort_failed
+fi
+pass "output directory contains only the five expected artifact names"
+OUT="$(cd -- "${OUT}" && pwd)"
+
+TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/plin-package-loop.XXXXXX")"
+cleanup() {
+  rm -rf "${TMP_WORK}"
+}
+trap cleanup EXIT
+
+TARBALL_PATH="${OUT}/${TARBALL_NAME}"
+DEB_PATH="${OUT}/${DEB_NAME}"
+WEB_PATH="${OUT}/${WEB_NAME}"
+MANIFEST_PATH="${OUT}/release-manifest.json"
+SUMS_PATH="${OUT}/SHA256SUMS"
 
 # Validate extracted layout, file modes, web references, and allowlists.
 verify_layout() {
@@ -941,17 +1000,53 @@ if [ ! -f "${SUMS_PATH}" ]; then
   fail "SHA256SUMS missing"
 else
   pass "SHA256SUMS present"
-  sums_issues=()
-  for artifact in "${TARBALL_NAME}" "${DEB_NAME}" "${WEB_NAME}" "release-manifest.json"; do
-    grep -Eq "[[:space:]]${artifact//./\\.}$" "${SUMS_PATH}" || sums_issues+=("missing ${artifact}")
-  done
-  if grep -Eq '^[0-9a-f]{64}[[:space:]]+SHA256SUMS$' "${SUMS_PATH}"; then
-    sums_issues+=("SHA256SUMS lists itself")
-  fi
-  if [ "${#sums_issues[@]}" -eq 0 ]; then
-    pass "SHA256SUMS covers all artifacts and not itself"
+  if out="$(python3 - "${SUMS_PATH}" "${TARBALL_NAME}" "${DEB_NAME}" "${WEB_NAME}" 2>&1 <<'PY'
+import pathlib
+import re
+import sys
+
+sums_path = pathlib.Path(sys.argv[1])
+expected = {sys.argv[2], sys.argv[3], sys.argv[4], "release-manifest.json"}
+issues = []
+try:
+    text = sums_path.read_text(encoding="utf-8")
+except UnicodeDecodeError as exc:
+    print(f"SHA256SUMS is not valid UTF-8: {exc}")
+    raise SystemExit(1)
+if not text.endswith("\n") or text == "":
+    issues.append("file must be non-empty and end with a newline")
+lines = text.split("\n")
+if lines and lines[-1] == "":
+    lines.pop()
+line_re = re.compile(r"^([0-9a-f]{64})  (\S+)$")
+seen = {}
+for number, line in enumerate(lines, 1):
+    match = line_re.fullmatch(line)
+    if match is None:
+        issues.append(f"line {number} is not '<64 lowercase hex>  <artifact>': {line!r}")
+        continue
+    digest, name = match.groups()
+    if name in seen:
+        issues.append(f"duplicate entry for {name}")
+    else:
+        seen[name] = digest
+    if name not in expected:
+        issues.append(f"unexpected entry: {name}")
+missing = sorted(expected - set(seen))
+if missing:
+    issues.append("missing entries: " + ", ".join(missing))
+if len(lines) != len(expected):
+    issues.append(f"expected exactly {len(expected)} lines, found {len(lines)}")
+if issues:
+    for issue in issues:
+        print(issue)
+    raise SystemExit(1)
+print("exact expected artifact lines present (no missing/extra/duplicate entries)")
+PY
+)"; then
+    pass "SHA256SUMS contains exactly the expected artifact lines (${out})"
   else
-    fail "SHA256SUMS coverage: ${sums_issues[*]}"
+    fail "SHA256SUMS format/coverage invalid: ${out}"
   fi
   if out="$(cd "${OUT}" && sha256sum -c --strict SHA256SUMS 2>&1)"; then
     pass "sha256sum -c --strict passes"

@@ -61,14 +61,61 @@ if [ "${#ELFS[@]}" -eq 0 ]; then
 fi
 
 version_gt() {
-  # Returns 0 if $1 > $2 using GNU version sort (numeric component-wise).
+  # Returns 0 if numeric dot-separated version $1 > $2. Compare each numeric
+  # component explicitly so 2.9 < 2.35 < 2.100 and 3.4.9 < 3.4.30 < 3.4.100.
   local candidate="$1" limit="$2"
-  [ "${candidate}" != "${limit}" ] || return 1
-  [ "$(printf '%s\n%s\n' "${limit}" "${candidate}" | sort -V | tail -n 1)" = "${candidate}" ]
+  local -a candidate_parts=() limit_parts=()
+  local old_ifs="${IFS}"
+  local IFS='.'
+  read -r -a candidate_parts <<< "${candidate}"
+  read -r -a limit_parts <<< "${limit}"
+  IFS="${old_ifs}"
+  local count="${#candidate_parts[@]}"
+  if [ "${#limit_parts[@]}" -gt "${count}" ]; then
+    count="${#limit_parts[@]}"
+  fi
+  local i cv lv
+  for ((i = 0; i < count; i++)); do
+    cv="${candidate_parts[i]:-0}"
+    lv="${limit_parts[i]:-0}"
+    if (( 10#${cv} > 10#${lv} )); then
+      return 0
+    fi
+    if (( 10#${cv} < 10#${lv} )); then
+      return 1
+    fi
+  done
+  return 1
 }
 
-command -v sort >/dev/null 2>&1 || { echo "error: sort is required" >&2; exit 1; }
-command -v awk >/dev/null 2>&1 || { echo "error: awk is required" >&2; exit 1; }
+extract_max_version() {
+  # Extract all version tokens for a prefix from tool output and return the
+  # numerically greatest one (empty when none). grep exit 1 (no match) is
+  # allowed; grep errors and all tool/read failures are reported as failures
+  # rather than masked as "none".
+  local prefix="$1" output="$2"
+  local matches rc line version max=""
+  if matches="$(grep -oE "${prefix}_[0-9]+(\.[0-9]+)+" <<< "${output}")"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [ "${rc}" -eq 1 ]; then
+    return 0
+  fi
+  if [ "${rc}" -ne 0 ]; then
+    echo "error: grep failed while extracting ${prefix} symbol versions (exit ${rc})" >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -n "${line}" ] || continue
+    version="${line#"${prefix}_"}"
+    if [ -z "${max}" ] || version_gt "${version}" "${max}"; then
+      max="${version}"
+    fi
+  done <<< "${matches}"
+  printf '%s' "${max}"
+}
 
 for version in "${MAX_GLIBC}" "${MAX_GLIBCXX}"; do
   if ! [[ "${version}" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
@@ -84,7 +131,11 @@ for elf in "${ELFS[@]}"; do
     failures=$((failures + 1))
     continue
   fi
-  magic="$(LC_ALL=C head -c 4 -- "${elf}" 2>/dev/null || true)"
+  if ! magic="$(LC_ALL=C head -c 4 -- "${elf}" 2>/dev/null)"; then
+    echo "error: failed to read ELF header from ${elf}" >&2
+    failures=$((failures + 1))
+    continue
+  fi
   if [ "${magic}" != $'\x7fELF' ]; then
     echo "error: ${elf}: not an ELF file" >&2
     failures=$((failures + 1))
@@ -92,24 +143,30 @@ for elf in "${ELFS[@]}"; do
   fi
 
   if command -v objdump >/dev/null 2>&1; then
-    symbol_output="$(objdump -T -- "${elf}")"
+    if ! symbol_output="$(objdump -T -- "${elf}")"; then
+      echo "error: objdump failed while reading symbol versions from ${elf}" >&2
+      failures=$((failures + 1))
+      continue
+    fi
   elif command -v readelf >/dev/null 2>&1; then
-    symbol_output="$(readelf --dyn-syms --wide -- "${elf}")"
+    if ! symbol_output="$(readelf --dyn-syms --wide -- "${elf}")"; then
+      echo "error: readelf failed while reading symbol versions from ${elf}" >&2
+      failures=$((failures + 1))
+      continue
+    fi
   else
     echo "error: objdump or readelf is required to audit ${elf}" >&2
     exit 1
   fi
 
-  max_glibc_found="$(printf '%s\n' "${symbol_output}" \
-    | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' \
-    | sed 's/^GLIBC_//' \
-    | sort -Vu \
-    | tail -n 1 || true)"
-  max_glibcxx_found="$(printf '%s\n' "${symbol_output}" \
-    | grep -oE 'GLIBCXX_[0-9]+(\.[0-9]+)+' \
-    | sed 's/^GLIBCXX_//' \
-    | sort -Vu \
-    | tail -n 1 || true)"
+  if ! max_glibc_found="$(extract_max_version GLIBC "${symbol_output}")"; then
+    failures=$((failures + 1))
+    continue
+  fi
+  if ! max_glibcxx_found="$(extract_max_version GLIBCXX "${symbol_output}")"; then
+    failures=$((failures + 1))
+    continue
+  fi
 
   file_failed=0
   if [ -n "${max_glibc_found}" ] && version_gt "${max_glibc_found}" "${MAX_GLIBC}"; then
