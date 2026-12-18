@@ -1,0 +1,13 @@
+[package]
+name = "plin-display"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Deterministic session detection and display/compositor artifact generation for Plin"
+
+[dependencies]
+plin-config = { path = "../plin-config" }
+plin-core = { path = "../plin-core" }
+thiserror = { workspace = true }

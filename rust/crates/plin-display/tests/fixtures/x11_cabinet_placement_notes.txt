@@ -1,0 +1,4 @@
+# Plin X11 EWMH window placement notes
+# title="Visual Pinball Player" role=playfield display=DP-1 fullscreen=borderless output_mode=fullscreen window=0,0,1080x1920
+# title="Visual Pinball Backglass" role=backglass display=HDMI-A-1 fullscreen=borderless output_mode=floating window=0,0,1920x1080
+# title="Visual Pinball Score View" role=dmd display=DP-2 fullscreen=windowed output_mode=floating window=148,64,728x640

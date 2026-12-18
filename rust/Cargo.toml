@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/plin-core",
     "crates/plin-config",
+    "crates/plin-vpx",
+    "crates/plin-display",
+    "crates/plin-runtime",
     "crates/plin-cli",
 ]
 
@@ -15,6 +18,7 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

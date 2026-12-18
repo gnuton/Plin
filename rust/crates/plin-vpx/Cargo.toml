@@ -1,0 +1,13 @@
+[package]
+name = "plin-vpx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Versioned Visual Pinball X adapter contract (vpx109) for Plin"
+
+[dependencies]
+plin-config = { path = "../plin-config" }
+plin-core = { path = "../plin-core" }
+thiserror = { workspace = true }
