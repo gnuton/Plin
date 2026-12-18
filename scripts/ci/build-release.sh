@@ -97,8 +97,12 @@ if ! [[ "${DEBIAN_VERSION}" =~ ^[0-9A-Za-z.+~-]+$ ]]; then
   die "derived Debian version is invalid: ${DEBIAN_VERSION}"
 fi
 
+# GitHub Releases normalizes '~' in asset names to '.', which would break
+# downloaded SHA256SUMS verification. Use a GitHub-safe artifact filename while
+# keeping the Debian control Version (with '~') unchanged.
+DEB_FILENAME_VERSION="${DEBIAN_VERSION//\~/.}"
 TARBALL_NAME="plin-${VERSION}-linux-x86_64.tar.gz"
-DEB_NAME="plin_${DEBIAN_VERSION}_amd64.deb"
+DEB_NAME="plin_${DEB_FILENAME_VERSION}_amd64.deb"
 WEB_NAME="plin-web-${VERSION}.tar.gz"
 
 # Output-directory contract:

@@ -220,7 +220,7 @@ bash scripts/ci/package-loop.sh --out dist --skip-build
 
 Output-directory contract: `--out` may be nonexistent, empty, or contain only
 the exact five current-version artifact names from a previous run
-(`plin-<version>-linux-x86_64.tar.gz`, `plin_<debian-version>_amd64.deb`,
+(`plin-<version>-linux-x86_64.tar.gz`, `plin_<debian-filename-version>_amd64.deb`,
 `plin-web-<version>.tar.gz`, `release-manifest.json`, `SHA256SUMS`). A file or
 symlink at `--out`, or any other/stale entry, is rejected with a clear error
 and preserved; unrelated files are never deleted. `package-loop.sh` enforces
@@ -231,15 +231,18 @@ output directory.
 
 Artifacts written under `dist/` (gitignored; version derived from
 `rust/Cargo.toml`; current workspace version `0.1.0-alpha.1` maps to Debian
-version `0.1.0~alpha.1-1`):
+control version `0.1.0~alpha.1-1`):
 
 - `plin-0.1.0-alpha.1-linux-x86_64.tar.gz` — portable root containing
   `bin/{plin,plind,plin-feed-sign}`, `lib/plin/web/` production bundle,
   `share/plin/systemd/plin.service`, `share/plin/docs/`, and
   `share/plin/legal/{NOTICES.txt,SBOM.json,license-inventory.json}`.
-- `plin_0.1.0~alpha.1-1_amd64.deb` — Debian package installing `/usr/bin/{plin,plind,plin-feed-sign}`,
+- `plin_0.1.0.alpha.1-1_amd64.deb` — Debian package (control `Version:
+  0.1.0~alpha.1-1`) installing `/usr/bin/{plin,plind,plin-feed-sign}`,
   `/usr/lib/plin/web/`, `/usr/lib/systemd/user/plin.service`, and
-  `/usr/share/doc/plin/` docs/legal files; no maintainer scripts.
+  `/usr/share/doc/plin/` docs/legal files; no maintainer scripts. The artifact
+  filename replaces `~` with `.` because GitHub Releases normalizes `~` in
+  asset names, keeping published filenames aligned with `SHA256SUMS`.
 - `plin-web-0.1.0-alpha.1.tar.gz` — production web bundle only.
 - `release-manifest.json` — schema/version/artifacts with sizes/SHA-256,
   commit when available, and deterministic `source_date_epoch` metadata.

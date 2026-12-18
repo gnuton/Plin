@@ -72,6 +72,10 @@ RG-0, or RG-1, and it is not yet a playable bundle.
 - Release output directories reject stale/unexpected entries and file/symlink
   `--out` paths without deleting unrelated files; `package-loop.sh` enforces
   the five-name output allowlist and exact `SHA256SUMS` contents.
+- GitHub Releases normalize `~` in asset names to `.`, so the Debian artifact
+  filename is `plin_0.1.0.alpha.1-1_amd64.deb` while its control `Version`
+  remains `0.1.0~alpha.1-1`; published `SHA256SUMS` and
+  `release-manifest.json` reference the downloadable asset filename.
 - Preliminary legal artifacts are explicitly marked walking-skeleton pending
   VG-6/AC-10 and are not a completed legal audit. Unknown/transitive
   dependencies are marked `NOASSERTION` / see upstream.
