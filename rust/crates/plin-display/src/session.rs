@@ -80,7 +80,8 @@ fn desktop_has(desktop: &str, token: &str) -> bool {
 ///    Steam Deck + Wayland with no KDE/desktop desktop hint.
 /// 2. Wayland sessions (`XDG_SESSION_TYPE=wayland`, or `WAYLAND_DISPLAY` when
 ///    the session type is not explicitly `x11`): Hyprland, Sway, or KDE
-///    Plasma (`kde`/`plasma`) map to `Hyprland`, `Sway`, or `KWin`; other
+///    Plasma (`kde` or `plasma` in either `XDG_CURRENT_DESKTOP` or
+///    `XDG_SESSION_DESKTOP`) map to `Hyprland`, `Sway`, or `KWin`; other
 ///    Wayland desktops (including GNOME) map to `Unknown`.
 /// 3. X11 sessions (`XDG_SESSION_TYPE=x11` or `DISPLAY` without Wayland) map
 ///    to `X11`, including KDE Plasma X11 (which uses the RandR path).
@@ -129,16 +130,16 @@ where
         || (!session_is_x11 && wayland_display.is_some());
 
     if wayland_session {
-        if desktop_has(&current_desktop, "hyprland") || desktop_has(&session_desktop, "hyprland") {
+        let desktop_matches = |token: &str| {
+            desktop_has(&current_desktop, token) || desktop_has(&session_desktop, token)
+        };
+        if desktop_matches("hyprland") {
             return SessionKind::Hyprland;
         }
-        if desktop_has(&current_desktop, "sway") || desktop_has(&session_desktop, "sway") {
+        if desktop_matches("sway") {
             return SessionKind::Sway;
         }
-        if desktop_has(&current_desktop, "kde")
-            || desktop_has(&current_desktop, "plasma")
-            || desktop_has(&session_desktop, "kde")
-        {
+        if desktop_matches("kde") || desktop_matches("plasma") {
             return SessionKind::KWin;
         }
         return SessionKind::Unknown;
@@ -189,6 +190,15 @@ mod tests {
                     ("XDG_SESSION_TYPE", "wayland"),
                     ("WAYLAND_DISPLAY", "wayland-0"),
                     ("XDG_CURRENT_DESKTOP", "KDE"),
+                ],
+                SessionKind::KWin,
+            ),
+            (
+                "kwin wayland session desktop plasma",
+                vec![
+                    ("XDG_SESSION_TYPE", "wayland"),
+                    ("WAYLAND_DISPLAY", "wayland-0"),
+                    ("XDG_SESSION_DESKTOP", "plasma"),
                 ],
                 SessionKind::KWin,
             ),

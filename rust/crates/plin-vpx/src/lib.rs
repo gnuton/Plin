@@ -34,7 +34,8 @@
 //! * ancillary `render_rotation`: degrees `0/90/180/270` map to VPX enum
 //!   indices `0/1/2/3` in `BackglassRotation`, `ScoreViewRotation`,
 //!   `TopperRotation`.
-//! * playfield `render_rotation` maps to `[TableOverride] ViewCabRotation`
+//! * playfield effective `view.render_rotation` (defaults -> profile -> table
+//!   override -> launch override) maps to `[TableOverride] ViewCabRotation`
 //!   in degrees and selects cabinet view (`BGSet = 1`) when non-zero.
 //! * audio: `Sound3D` maps `stereo/rear/surround/6ch/ssf/front_right` to
 //!   VPX indices `0/1/2/4/5/6`; `MusicVolume` is the backglass volume,

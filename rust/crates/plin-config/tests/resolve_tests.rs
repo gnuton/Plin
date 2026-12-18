@@ -184,7 +184,9 @@ fn resolve_table_without_table_entry_uses_profile_defaults() {
     .unwrap();
 
     assert_eq!(effective.audio.volume.backglass, 100);
-    assert_eq!(effective.view.render_rotation, 0);
+    // The profile playfield render rotation is the effective view default.
+    assert_eq!(effective.profile_view_render_rotation, 90);
+    assert_eq!(effective.view.render_rotation, 90);
     assert!(effective.pup.option_dir.is_none());
     assert_eq!(effective.compatibility, CompatibilityFlags::default());
 
@@ -203,6 +205,108 @@ fn resolve_table_without_table_entry_uses_profile_defaults() {
         })
     );
     assert_eq!(dmd.render_rotation, 0);
+}
+
+#[test]
+fn playfield_render_rotation_precedence_profile_table_launch() {
+    let mut config = Config::example();
+    config
+        .profiles
+        .get_mut("cabinet")
+        .unwrap()
+        .tables
+        .get_mut("vps:1234")
+        .unwrap()
+        .view
+        .as_mut()
+        .unwrap()
+        .render_rotation = Some(270);
+
+    let playfield_rotation = |effective: &plin_config::EffectiveConfig| {
+        effective
+            .displays
+            .iter()
+            .find(|display| display.role == DisplayRole::Playfield)
+            .unwrap()
+            .render_rotation
+    };
+
+    // Profile layer.
+    let profile_only = resolve_table(
+        &config,
+        "cabinet",
+        &table_id("vps:9999"),
+        &LaunchOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(profile_only.profile_view_render_rotation, 90);
+    assert_eq!(profile_only.view.render_rotation, 90);
+    assert_eq!(playfield_rotation(&profile_only), 90);
+
+    // Table override layer.
+    let table_only = resolve_table(
+        &config,
+        "cabinet",
+        &table_id("vps:1234"),
+        &LaunchOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(table_only.profile_view_render_rotation, 90);
+    assert_eq!(table_only.view.render_rotation, 270);
+    assert_eq!(playfield_rotation(&table_only), 270);
+
+    // Launch override with no table view override.
+    let launch_only = resolve_table(
+        &config,
+        "cabinet",
+        &table_id("vps:9999"),
+        &LaunchOverrides {
+            render_rotation: Some(180),
+            ..LaunchOverrides::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(launch_only.profile_view_render_rotation, 90);
+    assert_eq!(launch_only.view.render_rotation, 180);
+    assert_eq!(playfield_rotation(&launch_only), 180);
+
+    // Both set: launch wins over table override.
+    let both = resolve_table(
+        &config,
+        "cabinet",
+        &table_id("vps:1234"),
+        &LaunchOverrides {
+            render_rotation: Some(180),
+            ..LaunchOverrides::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(both.profile_view_render_rotation, 90);
+    assert_eq!(both.view.render_rotation, 180);
+    assert_eq!(playfield_rotation(&both), 180);
+
+    // A display-specific playfield launch override updates the canonical
+    // view rotation when no top-level view override is given.
+    let mut displays = BTreeMap::new();
+    displays.insert(
+        DisplayRole::Playfield,
+        DisplayOverride {
+            render_rotation: Some(270),
+            ..DisplayOverride::default()
+        },
+    );
+    let display_override = resolve_table(
+        &config,
+        "cabinet",
+        &table_id("vps:9999"),
+        &LaunchOverrides {
+            displays,
+            ..LaunchOverrides::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(display_override.view.render_rotation, 270);
+    assert_eq!(playfield_rotation(&display_override), 270);
 }
 
 #[test]

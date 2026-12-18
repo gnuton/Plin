@@ -97,7 +97,17 @@ fn sparse_delta_without_overrides_contains_no_keys() {
 
 #[test]
 fn delta_only_emits_explicit_fields() {
-    let config = support::cabinet_config(false);
+    let mut config = support::cabinet_config(false);
+    // Keep the table audio profile but no table view override so the sparse
+    // audio-only delta does not emit TableOverride.
+    config
+        .profiles
+        .get_mut("cabinet")
+        .unwrap()
+        .tables
+        .get_mut("vps:1234")
+        .unwrap()
+        .view = None;
     let effective = support::resolve(&config, "cabinet", "vps:1234");
     let overrides = plin_config::TableOverrides {
         audio: Some(plin_config::TableAudioOverride {
@@ -170,6 +180,101 @@ fn table_delta_dmd_override_requires_dmd_display() {
             role: DisplayRole::Dmd
         }
     ));
+}
+
+#[test]
+fn render_rotation_launch_override_without_table_view_reflects_everywhere() {
+    let config = support::cabinet_config(false);
+    let table_id = TableId::parse("vps:9999").unwrap();
+    let launch = LaunchOverrides {
+        render_rotation: Some(180),
+        ..LaunchOverrides::default()
+    };
+    let effective = plin_config::resolve_table(&config, "cabinet", &table_id, &launch).unwrap();
+    assert_eq!(effective.profile_view_render_rotation, 90);
+    assert_eq!(effective.view.render_rotation, 180);
+    let playfield = effective
+        .displays
+        .iter()
+        .find(|display| display.role == DisplayRole::Playfield)
+        .unwrap();
+    assert_eq!(playfield.render_rotation, 180);
+
+    let adapter = VpxAdapter::vpx109();
+    let runtime = adapter.generate_runtime_ini(&effective).unwrap();
+    assert!(runtime.contains("BGSet = 1\n"));
+    assert!(runtime.contains("[TableOverride]\nViewCabRotation = 180\n"));
+    assert!(!runtime.contains("ViewCabRotation = 90"));
+
+    let overrides = plin_config::TableOverrides::default();
+    let delta = adapter
+        .generate_table_delta_ini(&effective, &overrides)
+        .unwrap();
+    assert!(delta.contains("[TableOverride]\nViewCabRotation = 180\n"));
+    assert!(!delta.contains("ViewCabRotation = 90"));
+    assert!(!delta.contains("[Player]"));
+}
+
+#[test]
+fn render_rotation_table_override_without_launch_reflects_everywhere() {
+    let config = support::cabinet_config(false);
+    let table_id = TableId::parse("vps:1234").unwrap();
+    let effective =
+        plin_config::resolve_table(&config, "cabinet", &table_id, &LaunchOverrides::default())
+            .unwrap();
+    assert_eq!(effective.profile_view_render_rotation, 90);
+    assert_eq!(effective.view.render_rotation, 270);
+    let playfield = effective
+        .displays
+        .iter()
+        .find(|display| display.role == DisplayRole::Playfield)
+        .unwrap();
+    assert_eq!(playfield.render_rotation, 270);
+
+    let adapter = VpxAdapter::vpx109();
+    let runtime = adapter.generate_runtime_ini(&effective).unwrap();
+    assert!(runtime.contains("[TableOverride]\nViewCabRotation = 270\n"));
+    assert!(!runtime.contains("ViewCabRotation = 90"));
+
+    let overrides = config.profiles["cabinet"].tables["vps:1234"].clone();
+    let delta = adapter
+        .generate_table_delta_ini(&effective, &overrides)
+        .unwrap();
+    assert!(delta.contains("[TableOverride]\nViewCabRotation = 270\n"));
+    assert!(!delta.contains("ViewCabRotation = 90"));
+}
+
+#[test]
+fn render_rotation_launch_wins_over_table_override_in_ini_and_delta() {
+    let config = support::cabinet_config(false);
+    let table_id = TableId::parse("vps:1234").unwrap();
+    let launch = LaunchOverrides {
+        render_rotation: Some(180),
+        ..LaunchOverrides::default()
+    };
+    let effective = plin_config::resolve_table(&config, "cabinet", &table_id, &launch).unwrap();
+    assert_eq!(effective.profile_view_render_rotation, 90);
+    assert_eq!(effective.view.render_rotation, 180);
+    let playfield = effective
+        .displays
+        .iter()
+        .find(|display| display.role == DisplayRole::Playfield)
+        .unwrap();
+    assert_eq!(playfield.render_rotation, 180);
+
+    let adapter = VpxAdapter::vpx109();
+    let runtime = adapter.generate_runtime_ini(&effective).unwrap();
+    assert!(runtime.contains("[TableOverride]\nViewCabRotation = 180\n"));
+    assert!(!runtime.contains("ViewCabRotation = 270"));
+    assert!(!runtime.contains("ViewCabRotation = 90"));
+
+    let overrides = config.profiles["cabinet"].tables["vps:1234"].clone();
+    let delta = adapter
+        .generate_table_delta_ini(&effective, &overrides)
+        .unwrap();
+    assert!(delta.contains("[TableOverride]\nViewCabRotation = 180\n"));
+    assert!(!delta.contains("ViewCabRotation = 270"));
+    assert!(!delta.contains("ViewCabRotation = 90"));
 }
 
 #[test]

@@ -402,6 +402,14 @@ fn session_detection_applies_deterministic_precedence() {
     );
     assert_eq!(
         detect(&[
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_SESSION_DESKTOP", "plasma"),
+        ]),
+        SessionKind::KWin
+    );
+    assert_eq!(
+        detect(&[
             ("WAYLAND_DISPLAY", "wayland-1"),
             ("XDG_CURRENT_DESKTOP", "Hyprland"),
         ]),

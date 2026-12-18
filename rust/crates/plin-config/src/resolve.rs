@@ -136,6 +136,10 @@ pub struct LaunchOverrides {
 }
 
 /// Resolved per-table view settings.
+///
+/// `render_rotation` is the effective playfield render rotation after
+/// precedence defaults -> profile playfield default -> table override ->
+/// launch override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ViewConfig {
@@ -161,6 +165,9 @@ pub struct EffectiveConfig {
     pub input: InputConfig,
     pub dof: DofConfig,
     pub view: ViewConfig,
+    /// Profile-layer playfield render rotation baseline (before table and
+    /// launch overrides), used to keep sparse per-table deltas sparse.
+    pub profile_view_render_rotation: u16,
     pub pup: PupConfig,
     pub compatibility: CompatibilityFlags,
 }
@@ -187,8 +194,16 @@ pub fn resolve_table(
                 profile: profile_name.to_string(),
             })?;
 
-    // Defaults are represented by the defaulted profile sections and effective
-    // defaults below; user preferences are carried in `preferences`.
+    // Effective playfield render rotation starts from the profile layer
+    // (defaults are represented by the defaulted profile sections and
+    // effective defaults below); user preferences are carried in
+    // `preferences`.
+    let profile_render_rotation = profile
+        .displays
+        .iter()
+        .find(|display| display.role == DisplayRole::Playfield)
+        .map(|display| display.render_rotation)
+        .unwrap_or(0);
     let mut effective = EffectiveConfig {
         runtime: config.runtime.clone(),
         preferences: config.preferences.clone(),
@@ -198,7 +213,10 @@ pub fn resolve_table(
         audio: profile.audio.clone(),
         input: profile.input.clone(),
         dof: profile.dof.clone(),
-        view: ViewConfig::default(),
+        view: ViewConfig {
+            render_rotation: profile_render_rotation,
+        },
+        profile_view_render_rotation: profile_render_rotation,
         pup: PupConfig::default(),
         compatibility: CompatibilityFlags::default(),
     };
@@ -238,6 +256,13 @@ pub fn resolve_table(
         if let Some(view) = &table_overrides.view {
             if let Some(rotation) = view.render_rotation {
                 effective.view.render_rotation = rotation;
+                if let Some(playfield) = effective
+                    .displays
+                    .iter_mut()
+                    .find(|display| display.role == DisplayRole::Playfield)
+                {
+                    playfield.render_rotation = rotation;
+                }
             }
         }
         if let Some(compatibility) = &table_overrides.compatibility {
@@ -248,6 +273,13 @@ pub fn resolve_table(
     // Launch-time argument layer (highest precedence).
     if let Some(rotation) = launch_overrides.render_rotation {
         effective.view.render_rotation = rotation;
+        if let Some(playfield) = effective
+            .displays
+            .iter_mut()
+            .find(|display| display.role == DisplayRole::Playfield)
+        {
+            playfield.render_rotation = rotation;
+        }
     }
     if let Some(value) = launch_overrides.volume.playfield {
         effective.audio.volume.playfield = value;
@@ -259,6 +291,7 @@ pub fn resolve_table(
         effective.audio.volume.haptic = value;
     }
 
+    let mut playfield_display_rotation_override = None;
     for (role, overrides) in &launch_overrides.displays {
         let Some(display) = effective
             .displays
@@ -294,6 +327,18 @@ pub fn resolve_table(
         }
         if let Some(render_rotation) = overrides.render_rotation {
             display.render_rotation = render_rotation;
+            if *role == DisplayRole::Playfield {
+                playfield_display_rotation_override = Some(render_rotation);
+            }
+        }
+    }
+
+    // A display-specific playfield launch override also updates the canonical
+    // view rotation when no explicit top-level view render_rotation override
+    // was supplied. Both are launch-layer arguments.
+    if launch_overrides.render_rotation.is_none() {
+        if let Some(rotation) = playfield_display_rotation_override {
+            effective.view.render_rotation = rotation;
         }
     }
 
