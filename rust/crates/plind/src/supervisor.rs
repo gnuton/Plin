@@ -2119,6 +2119,9 @@ mod tests {
 
     #[test]
     fn cancel_kills_process_and_reports_cancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
         let (dir, mut context, table) = setup();
         let child_pid_file = dir.path().join("child.pid");
         context
@@ -2132,9 +2135,15 @@ mod tests {
             child_pid_file.to_string_lossy().to_string(),
         );
         let cancel = CancelFlag::default();
+        let running = Arc::new(AtomicBool::new(false));
+        let running_observer = running.clone();
+        let running_trigger = running.clone();
         let cancel_trigger = cancel.clone();
         let trigger = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(150));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !running_trigger.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
             cancel_trigger.request();
         });
         let report = execute_launch(
@@ -2142,9 +2151,19 @@ mod tests {
             "launch-test-cancel",
             &request(&table, &fixture_vpx(), None),
             &cancel,
-            |_| {},
+            |progress| {
+                if let LaunchProgress::State(state, _) = progress {
+                    if state == LaunchState::Running {
+                        running_observer.store(true, Ordering::SeqCst);
+                    }
+                }
+            },
         );
         trigger.join().unwrap();
+        assert!(
+            running.load(Ordering::SeqCst),
+            "launch never reached RUNNING before cancellation"
+        );
         assert_eq!(report.state, LaunchState::Cancelled);
         assert!(report.cancelled);
         assert!(!report.success);
