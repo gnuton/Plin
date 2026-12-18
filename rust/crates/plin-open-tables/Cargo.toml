@@ -1,0 +1,28 @@
+[package]
+name = "plin-open-tables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Signed Open Tables feed verification, download guards, and staged atomic install for Plin"
+default-run = "plin-feed-sign"
+
+[[bin]]
+name = "plin-feed-sign"
+path = "src/bin/plin-feed-sign.rs"
+
+[dependencies]
+base64 = { workspace = true }
+ed25519-dalek = { workspace = true }
+plin-core = { path = "../plin-core" }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+ureq = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,4 +1,5 @@
 mod detect;
+mod feed;
 mod validate;
 
 use std::path::PathBuf;
@@ -12,8 +13,9 @@ use clap::{Args, Parser, Subcommand};
     name = "plin",
     version,
     about = "Plin Linux virtual pinball bundle CLI (walking skeleton)",
-    long_about = "Plin is a Linux virtual pinball bundle. This walking-skeleton CLI currently \
-                  supports configuration validation and lightweight environment detection."
+    long_about = "Plin is a Linux virtual pinball bundle. This walking-skeleton CLI supports \
+                  configuration validation, lightweight environment detection, and the opt-in \
+                  Open Tables feed (validate, list, status, enable, disable, install, uninstall)."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -26,6 +28,8 @@ enum Commands {
     ValidateConfig(ValidateConfigArgs),
     /// Report lightweight environment and version information.
     Detect(DetectArgs),
+    /// Manage the opt-in signed Open Tables feed.
+    Feed(feed::FeedArgs),
 }
 
 #[derive(Debug, Args)]
@@ -49,5 +53,6 @@ fn main() -> ExitCode {
     match cli.command {
         Commands::ValidateConfig(args) => validate::run(&args.path, args.json),
         Commands::Detect(args) => detect::run(args.json),
+        Commands::Feed(args) => feed::run(args),
     }
 }

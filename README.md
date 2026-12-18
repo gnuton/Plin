@@ -21,19 +21,28 @@ product. It is not yet a playable bundle.
   validation with field paths, `config.toml.bak` snapshot recovery, atomic
   saves, EDID-set profile resolution, and deterministic precedence resolution
   (`resolve_profile`, `resolve_table`).
+- `plin-open-tables` (library + `plin-feed-sign` offline helper): strict
+  schema-1 Open Tables manifest validation, RFC 8785 JCS canonicalization and
+  Ed25519 verification, SPDX/license/attestation curation policy, host/IP/URL
+  and redirect download guards, payload allowlist, private staging, atomic
+  install/uninstall with provenance and attribution, and opt-in feed state.
 - `plin-cli` (`plin` binary): `--version`, `validate-config <path> [--json]`,
-  and `detect [--json]`.
+  `detect [--json]`, and `feed validate|list|status|enable|disable|install|uninstall`.
 - `config/examples/cabinet.toml`: example schema-1 cabinet configuration.
+- `feed/`: feed policy (`feed/README.md`), production public key ring
+  (`feed/keys/`, public only), curation checklist, JSON Schema, and test-only
+  fixtures (`feed/fixtures/`, test keys marked `test_only: true`).
 - `scripts/ci/rust.sh`: local Rust format/lint/test entry point.
+- `scripts/ci/test-feed.sh`: Open Tables feed security fixture test runner
+  (TI-10; local fixtures, no live network).
 - `docs/`: architecture, requirements, delivery plan, CI/CD contract, and
   research.
 
 Not yet implemented in this slice: `plind` daemon/API/supervisor, `plin-vpx`
-INI generation, `plin-display` probe/placement, runtime manifest/verification,
-`plin-open-tables` feed, Svelte control UI, VPinFE integration, packaging
-artifacts, and GitHub Actions workflows. Those are planned for subsequent
-walking-skeleton steps; real engine/frontend/hardware/legal validation remains
-deferred to Phase 0/1 work.
+INI generation, `plin-display` probe/placement, Svelte control UI, VPinFE
+integration, packaging artifacts, and GitHub Actions workflows. Those are
+planned for subsequent walking-skeleton steps; real
+engine/frontend/hardware/legal validation remains deferred to Phase 0/1 work.
 
 ## Quickstart (current walking skeleton)
 
@@ -55,13 +64,31 @@ cargo run --locked --manifest-path rust/Cargo.toml -p plin-cli --bin plin -- \
 cargo run --locked --manifest-path rust/Cargo.toml -p plin-cli --bin plin -- \
   detect --json
 
+# Open Tables feed: validate/list fixture with test keys (read-only, no network)
+cargo run --locked --manifest-path rust/Cargo.toml -p plin-cli --bin plin -- \
+  feed validate feed/fixtures/valid-feed.json --keys-dir feed/fixtures/keys --json
+
+# Opt-in feed state (disabled by default; installs require an enabled feed)
+cargo run --locked --manifest-path rust/Cargo.toml -p plin-cli --bin plin -- \
+  feed enable --accept-policy --data-dir /tmp/plin-data --json
+cargo run --locked --manifest-path rust/Cargo.toml -p plin-cli --bin plin -- \
+  feed status --data-dir /tmp/plin-data --json
+
 # Format, lint, and test everything
 bash scripts/ci/rust.sh
+
+# Feed security fixtures (TI-10)
+bash scripts/ci/test-feed.sh
 ```
 
+Feed curation, key custody, license allowlist, and the offline `plin-feed-sign`
+procedure are documented in [feed/README.md](feed/README.md) and
+[feed/curation/CHECKLIST.md](feed/curation/CHECKLIST.md). The production private
+key stays offline outside the repository.
+
 Planned (not yet available) commands include `plin launch <table-id>`,
-`plin profile apply`, `plin runtime verify`, `plin feed ...`, and the
-`plind` daemon serving the setup/control UI.
+`plin profile apply`, `plin runtime verify`, and the `plind` daemon serving the
+setup/control UI.
 
 ## Documentation
 

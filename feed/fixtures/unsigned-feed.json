@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "feed_id": "test.open-tables",
+  "feed_version": 1,
+  "generated_at": "2026-12-18T12:00:00Z",
+  "entries": [
+    {
+      "id": "org.plin.demo-table",
+      "title": "Plin Demo Table",
+      "authors": ["Plin contributors"],
+      "license": "CC-BY-4.0",
+      "license_url": "https://example.org/plin-demo/license",
+      "evidence_url": "https://example.org/plin-demo/redistribution-evidence",
+      "source_url": "https://example.org/plin-demo/source",
+      "download_url": "https://example.org/plin-demo/demo-table-1.2.0.vpx",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "size_bytes": 1843200,
+      "version": "1.2.0",
+      "rom_free": true,
+      "automation_allowed": true,
+      "redistribution_allowed": true,
+      "third_party_assets_cleared": true,
+      "attribution": "Plin Demo Table by Plin contributors, CC-BY-4.0",
+      "compatibility": {
+        "runtime": "vpx109",
+        "min_runtime_version": "10.9.0",
+        "required_plugins": []
+      }
+    }
+  ]
+}
