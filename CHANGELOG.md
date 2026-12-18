@@ -51,6 +51,21 @@ RG-0, or RG-1, and it is not yet a playable bundle.
   skeleton; and non-buildable `packaging/flatpak/io.github.gnuton.Plin.yml`
   prototype with R1 permission set (VG-4).
 - Project docs: expanded `README.md`, `CONTRIBUTING.md`, and this changelog.
+- GitHub Actions workflows: `.github/workflows/ci.yml` (push branches, PR,
+  manual, reusable `workflow_call`; jobs `inventory`, `docs`, `workflow-lint`,
+  `rust`, `web`, `scripts`, `feed`, `daemon`, `packaging`) and
+  `.github/workflows/release.yml` (tag push `v*` and `workflow_dispatch` with
+  `dry_run` default true; `guard` -> reused CI `verify` -> `package` ->
+  conditional `publish` with job-scoped `contents: write`). Actions are pinned
+  by full commit SHA; Rust 1.100.1, Node 22, pnpm 10.34.9, and Cargo/pnpm cache
+  keys follow the pinned toolchains/lockfiles.
+- Local CI parity/guard scripts: `check-docs-links.sh` (TI-14),
+  `lint-workflows.sh` (TI-13, pinned actionlint v1.7.12 with verified SHA-256
+  download/cache), `check-test-inventory.sh` (TI-15, docs/05 inventory and
+  Supporting scripts parity), `release-guard.sh` (tag format/version ancestry
+  and dry-run/publish outputs), and `verify.sh` (sequential aggregate with
+  elapsed-time PASS/FAIL summary). `test-scripts.sh` now covers positive and
+  negative fixtures for these scripts.
 
 ### Notes
 
@@ -62,7 +77,9 @@ RG-0, or RG-1, and it is not yet a playable bundle.
   dependencies are marked `NOASSERTION` / see upstream.
 - Deferred beyond this slice: real VPX 10.9 build and glibc 2.35 gate (VG-1),
   real VPinFE/Chromium build and integration (VG-3), real Flatpak/OSTree/
-  AppImage builds (VG-4), hardware/display/input validation gates, and VG-6
-  final legal audit.
-- GitHub Actions workflows, test inventory/workflow lint/docs-link checks, and
-  `scripts/ci/verify.sh` are planned for the subsequent Step 8 CI change.
+  AppImage builds (VG-4), hardware/display/input validation gates, the optional
+  GHCR container image (no verified Dockerfile yet), and VG-6 final legal
+  audit.
+- Local checks pass before commit; GitHub Actions runs and the
+  `v0.1.0-alpha.1` prerelease publish are remote evidence recorded after the
+  Step 9 push, not claimed here.

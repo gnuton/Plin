@@ -15,7 +15,7 @@ Two workflow files live under `.github/workflows/`. Both invoke scripts in `scri
 
 **Triggers**
 
-- `push` to any branch, including `main`
+- `push` to any branch, including `main` (`branches: ['**']`, no tag trigger)
 - `pull_request`
 - `workflow_dispatch`
 - `workflow_call` so the release workflow reuses the exact CI checks
@@ -29,18 +29,18 @@ Two workflow files live under `.github/workflows/`. Both invoke scripts in `scri
 **Pinned tools and caches**
 
 - Rust version pinned in root `rust-toolchain.toml`; `rust/Cargo.lock` committed.
-- Node version pinned in `web/.node-version`; pnpm version pinned in `web/package.json` `packageManager`; `web/pnpm-lock.yaml` committed.
+- Node version pinned in `.nvmrc` and `web/.node-version`; pnpm version pinned in `web/package.json` `packageManager`; `web/pnpm-lock.yaml` committed.
 - Lockfile enforcement: dependency-resolving Rust commands use `--locked` (`cargo build --locked`, `cargo clippy --locked`, `cargo test --locked`). `cargo fmt --manifest-path rust/Cargo.toml --all -- --check` does not accept `--locked`, so the format script runs it and then checks `git diff --exit-code -- rust/Cargo.lock` (failing if the lockfile is missing or changed). Every local and CI web install runs `pnpm install --frozen-lockfile` in `web/` before typecheck, test, and build, and CI checks `git diff --exit-code -- web/pnpm-lock.yaml`. A missing or out-of-date lockfile fails CI.
 - GitHub Actions pinned by full commit SHA and updated by reviewed changes.
 - Caches are keyed by lockfile hash and toolchain version: Cargo registry/target cache keyed on `rust/Cargo.lock` and the Rust toolchain; pnpm store cache keyed on `web/pnpm-lock.yaml`. Caches never contain staging data, test keys used for production, or release artifacts.
-- Required runner tools: `bash`, `git`, `tar`, `gzip`, `sha256sum`, `dpkg-deb`, Rust with `rustfmt` and `clippy`, Node and pnpm, and a pinned `actionlint` binary or action.
+- Required runner tools: `bash`, `git`, `tar`, `gzip`, `sha256sum`, `dpkg-deb`, Rust with `rustfmt` and `clippy`, Node and pnpm, and a pinned `actionlint` binary or action. `scripts/ci/lint-workflows.sh` uses pinned `actionlint` v1.7.12 for linux/amd64, verifies the pinned tarball and binary SHA-256 values, and caches the binary under `$RUNNER_TOOL_CACHE` or `/tmp/opencode` (download on cache miss is tool setup only; shellcheck integration runs automatically when shellcheck is available).
 
 **Jobs**
 
 | Job | Runner | Local source of truth | What runs |
 |---|---|---|---|
 | `inventory` | `ubuntu-latest` | `scripts/ci/check-test-inventory.sh` | Verifies every local test target is registered in the inventory and invoked by a workflow job, and that workflow jobs do not invoke unregistered scripts |
-| `docs` | `ubuntu-latest` | `scripts/ci/check-docs-links.sh` | Checks relative Markdown links across `docs/` |
+| `docs` | `ubuntu-latest` | `scripts/ci/check-docs-links.sh` | Checks relative Markdown links across `docs/`, README/CHANGELOG/CONTRIBUTING, and feed/runtime/frontend/packaging Markdown |
 | `workflow-lint` | `ubuntu-latest` | `scripts/ci/lint-workflows.sh` | Runs pinned `actionlint` on `.github/workflows/*.yml` |
 | `rust` | `ubuntu-latest` | `scripts/ci/format-rust.sh`, `scripts/ci/lint-rust.sh`, `scripts/ci/test-rust.sh` | `cargo fmt --manifest-path rust/Cargo.toml --all -- --check` with `rust/Cargo.lock` unchanged check, `cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings`, `cargo test --manifest-path rust/Cargo.toml --workspace --all-targets --locked` |
 | `web` | `ubuntu-latest` | `scripts/ci/test-web.sh` | `(cd web && pnpm install --frozen-lockfile)`, `pnpm --dir web typecheck`, `pnpm --dir web test`, `pnpm --dir web build` |
@@ -68,7 +68,7 @@ Two workflow files live under `.github/workflows/`. Both invoke scripts in `scri
 
 **Tag guard and dry-run contract**
 
-- A `guard` job validates that any tag push matches `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$` and that the tagged commit is contained in `origin/main` history. Malformed tags and tags not reachable from `main` fail before build or publish.
+- A `guard` job (through `scripts/ci/release-guard.sh`) validates that any tag push matches `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`, that the tag version (without leading `v`) equals the workspace version in `rust/Cargo.toml`, and that the tagged commit is contained in `origin/main` history. Malformed tags, version mismatches, and tags not reachable from `main` fail before build or publish.
 - On `workflow_dispatch`, `dry_run` defaults to `true`: all checks and packaging run, artifacts upload as workflow artifacts, and no GitHub Release or container image is published. Setting `dry_run: false` requires the selected ref to be a valid `v*` tag that passes the tag guard.
 - On a `v*` tag push, the workflow runs as a real publish after the guard passes.
 - Job graph: `guard` -> `verify` (calls `ci.yml` through `workflow_call`) -> `package` -> `publish` when publishing; optional `image` depends on `package` and runs only when a verified Dockerfile and image smoke test exist. A dry run stops after packaging checks and artifact upload.
@@ -113,7 +113,18 @@ Every required check is listed here and invoked by a named workflow job. The loc
 | TI-14 | Documentation relative link check | `scripts/ci/check-docs-links.sh` | `docs` | Yes |
 | TI-15 | Test inventory parity (local targets match workflow jobs) | `scripts/ci/check-test-inventory.sh` | `inventory` | Yes |
 
-No required check may depend on live external network access. Feed tests use `127.0.0.1` fixture endpoints and committed test keys. Packaging tests run offline against committed sources and test fixtures. The `web` job and local web scripts run `pnpm install --frozen-lockfile` in `web/` before TI-06 to TI-08. The `rust` job and local Rust scripts use `--locked` for dependency-resolving commands (build, clippy, test) and check that `rust/Cargo.lock` is unchanged after `cargo fmt`; any lockfile drift fails CI.
+### Supporting scripts
+
+Scripts under `scripts/ci/` invoked by the workflows outside the TI-01 to TI-15 test targets are registered here; `scripts/ci/check-test-inventory.sh` rejects any direct workflow invocation of an unregistered script and checks these helpers exist and are executable.
+
+| Local script | Used by | Purpose |
+|---|---|---|
+| `scripts/ci/release-guard.sh` | `release.yml` (`guard`) | Validates tag format, workspace version match, `origin/main` ancestry, and dry-run/publish semantics; emits release workflow outputs |
+| `scripts/ci/build-release.sh` | `release.yml` (`package`) | Builds release binaries, web bundle, notices/SBOM inputs, portable tarball, `.deb`, web archive, manifest, and `SHA256SUMS` |
+| `scripts/ci/generate-notices.sh` | invoked by `build-release.sh` and local packaging flows | Regenerates deterministic offline notices, SBOM, and license inventory from committed inputs |
+| `scripts/ci/rust.sh` | local wrapper for the `rust` CI job scripts | Runs `format-rust.sh`, `lint-rust.sh`, and `test-rust.sh` in sequence |
+
+No required check may depend on live external test services or network access (package/tool setup such as `pnpm install --frozen-lockfile` from the committed lockfile or the checksum-verified actionlint download on cache miss is the only setup network use). Feed tests use `127.0.0.1` fixture endpoints and committed test keys. Packaging tests run offline against committed sources and test fixtures. The `web` job and local web scripts run `pnpm install --frozen-lockfile` in `web/` before TI-06 to TI-08. The `rust` job and local Rust scripts use `--locked` for dependency-resolving commands (build, clippy, test) and check that `rust/Cargo.lock` is unchanged after `cargo fmt`; any lockfile drift fails CI.
 
 ## 3. Loop contract
 

@@ -37,6 +37,9 @@ if [ "${lockfile_hash_before}" != "${lockfile_hash_after}" ]; then
   echo "error: web/pnpm-lock.yaml changed during the web checks" >&2
   exit 1
 fi
+if command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git -C "${REPO_ROOT}" diff --exit-code -- web/pnpm-lock.yaml
+fi
 
 # Build-artifact sanity check: the daemon injects the session token into an
 # exact placeholder in index.html, so the production bundle must keep it.

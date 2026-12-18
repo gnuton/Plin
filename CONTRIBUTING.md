@@ -22,8 +22,9 @@ Follow the loop contract in [docs/05-ci-cd-and-verification.md](docs/05-ci-cd-an
    truth; keep toolchains, lockfiles, and CI invocations aligned. Do not add a
    local-only required check.
 
-GitHub Actions workflows and `scripts/ci/verify.sh` are added in Step 8; until
-then run the individual local scripts below before declaring a change ready.
+GitHub Actions workflows in `.github/workflows/` invoke the same local scripts;
+run `bash scripts/ci/verify.sh` (or the individual scripts below) before
+declaring a change ready.
 
 ## Setup
 
@@ -57,7 +58,18 @@ bash scripts/ci/test-scripts.sh      # TI-09 shell/script tests + CLI smoke
 bash scripts/ci/test-feed.sh         # TI-10 feed security fixtures
 bash scripts/ci/test-daemon.sh       # TI-11 daemon/supervisor/CLI tests
 bash scripts/ci/package-loop.sh      # TI-12 build + artifact smoke loop
+bash scripts/ci/lint-workflows.sh    # TI-13 pinned actionlint (verified download)
+bash scripts/ci/check-docs-links.sh  # TI-14 relative Markdown link check
+bash scripts/ci/check-test-inventory.sh # TI-15 docs/05 parity with workflows
+bash scripts/ci/release-guard.sh     # release tag/dry-run guard (env inputs)
+bash scripts/ci/verify.sh            # aggregate all required checks, with summary
 ```
+
+`lint-workflows.sh` verifies and caches the pinned actionlint v1.7.12 binary
+under `$RUNNER_TOOL_CACHE` or `/tmp/opencode` on first use (requires
+`curl`/`wget`, `tar`, `sha256sum`; shellcheck is optional and auto-used when
+present). The other local checks use temp dirs/loopback fixtures and no live
+network.
 
 For packaging-only inspection of already built artifacts:
 

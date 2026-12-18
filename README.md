@@ -8,8 +8,10 @@ runtime/frontend/Flatpak work. It is not yet a playable bundle.
 
 - **Repository:** <https://github.com/gnuton/Plin.git>
 - **Status:** walking skeleton (a slice of Phase 0/1 work; it does not close
-  Phase 0, RG-0, or RG-1). GitHub Actions workflows are planned for the next
-  step and are not present yet.
+  Phase 0, RG-0, or RG-1). GitHub Actions workflows are defined in
+  `.github/workflows/` and the local aggregate is `scripts/ci/verify.sh`;
+  remote Actions run evidence will be recorded after the final push (Step 9),
+  and local checks passing are not a claim that Actions already ran.
 - **License:** GPL-3.0-or-later (`LICENSE`); see `NOTICE` and `legal/`
 - **Pinned toolchains:** Rust 1.100.1 (`rust-toolchain.toml`), Node 22
   (`.nvmrc`, `web/.node-version`), pnpm 10.34.9 (`web/package.json`)
@@ -77,7 +79,8 @@ runtime/frontend/Flatpak work. It is not yet a playable bundle.
 Deferred beyond this slice: real VPX 10.9 build/glibc 2.35 gate (VG-1), real
 VPinFE 3.0.0/Chromium build and integration (VG-3), real Flatpak/OSTree/AppImage
 builds (VG-4), display/hardware/input validation gates, VG-6 final legal audit,
-and GitHub Actions workflows/`verify.sh` (next CI step).
+the optional GHCR container image (no verified Dockerfile yet), and the actual
+remote GitHub Actions run/tag-publish evidence (Step 9).
 
 ## Quickstart (current walking skeleton)
 
@@ -145,21 +148,57 @@ this walking skeleton.
 Run from any directory; scripts resolve the repository root yourself.
 
 ```sh
-bash scripts/ci/format-rust.sh   # TI-01 cargo fmt + rust/Cargo.lock unchanged
-bash scripts/ci/lint-rust.sh     # TI-02 clippy -D warnings (--locked)
-bash scripts/ci/test-rust.sh     # TI-03 Rust workspace tests (--locked)
-bash scripts/ci/rust.sh          # wrapper running format + lint + test
-bash scripts/ci/test-web.sh      # TI-06..08 locked pnpm, typecheck, tests, build
-bash scripts/ci/test-scripts.sh  # TI-09 shell tests, ELF-audit fixture, CLI smoke
-bash scripts/ci/test-feed.sh     # TI-10 feed security fixtures (local only)
-bash scripts/ci/test-daemon.sh   # TI-11 daemon/supervisor/CLI tests
-bash scripts/ci/package-loop.sh  # TI-12 build + extract/smoke package loop
+bash scripts/ci/format-rust.sh        # TI-01 cargo fmt + rust/Cargo.lock unchanged
+bash scripts/ci/lint-rust.sh          # TI-02 clippy -D warnings (--locked)
+bash scripts/ci/test-rust.sh          # TI-03 Rust workspace tests (--locked)
+bash scripts/ci/rust.sh               # wrapper running format + lint + test
+bash scripts/ci/test-web.sh           # TI-06..08 locked pnpm, typecheck, tests, build
+bash scripts/ci/test-scripts.sh       # TI-09 shell tests, ELF-audit fixture, CLI smoke
+bash scripts/ci/test-feed.sh          # TI-10 feed security fixtures (local only)
+bash scripts/ci/test-daemon.sh        # TI-11 daemon/supervisor/CLI tests
+bash scripts/ci/package-loop.sh       # TI-12 build + extract/smoke package loop
+bash scripts/ci/lint-workflows.sh     # TI-13 pinned actionlint v1.7.12
+bash scripts/ci/check-docs-links.sh   # TI-14 relative Markdown link check
+bash scripts/ci/check-test-inventory.sh # TI-15 docs/05 parity with CI workflows
+bash scripts/ci/release-guard.sh      # release tag/dry-run guard (env inputs)
+bash scripts/ci/verify.sh             # run all required checks in sequence
 ```
 
-`scripts/ci/test-web.sh`, `test-feed.sh`, `test-daemon.sh`, and
-`test-scripts.sh` use temporary directories/loopback fixtures and no live
-network. GitHub Actions workflows, actionlint/docs-link/inventory parity checks
-(TI-13–TI-15), and `scripts/ci/verify.sh` are added in the subsequent CI step.
+`scripts/ci/test-web.sh`, `test-feed.sh`, `test-daemon.sh`, `test-scripts.sh`,
+`check-docs-links.sh`, and `check-test-inventory.sh` use temporary
+directories/loopback fixtures and no live network. `lint-workflows.sh`
+downloads the pinned `actionlint` v1.7.12 linux/amd64 release binary on cache
+miss into `/tmp/opencode` or `$RUNNER_TOOL_CACHE`, verifies its pinned SHA-256,
+and runs real actionlint (with shellcheck integration when shellcheck is
+present). `verify.sh --list` prints the check list; `verify.sh` runs every
+required check and summarizes elapsed time, failing non-zero if any check
+fails.
+
+## GitHub Actions CI and release workflows
+
+- `.github/workflows/ci.yml`: runs on `push` to branches, `pull_request`,
+  `workflow_dispatch`, and `workflow_call` with top-level
+  `permissions: contents: read` and CI concurrency cancellation. Jobs
+  `inventory`, `docs`, `workflow-lint`, `rust` (format/lint/test scripts), `web`,
+  `scripts`, `feed`, `daemon`, and `packaging` invoke the local scripts above.
+  Actions are pinned by full commit SHA; Rust 1.100.1, Node 22 (`.nvmrc`), and
+  pnpm 10.34.9 are installed from pinned configuration, with Cargo/pnpm caches
+  keyed on lockfiles and toolchains.
+- `.github/workflows/release.yml`: runs on `push` tags `v*` and
+  `workflow_dispatch` with boolean `dry_run` defaulting to `true`. `guard`
+  validates tag format, workspace version, and `origin/main` ancestry through
+  `scripts/ci/release-guard.sh`; `verify` reuses `ci.yml` via `workflow_call`;
+  `package` runs `build-release.sh --out dist` and
+  `package-loop.sh --out dist --skip-build` and uploads the five artifacts as a
+  workflow artifact; `publish` runs only on a real tag push or tag dispatch with
+  `dry_run: false`, verifies the downloaded artifacts/checksums, and creates a
+  GitHub Release (prerelease for alpha tags) with `GITHUB_TOKEN` and job-scoped
+  `permissions: contents: write`. No PATs, deploy keys, or production signing
+  keys are used. Dry-run branch dispatches package artifacts without requiring
+  a tag and never publish.
+- The optional GHCR container image job is omitted because no reviewed
+  Dockerfile/image smoke test exists yet. Remote Actions runs are not claimed
+  until Step 9 pushes the repository and records the run evidence.
 
 ## Packaging and release artifacts
 

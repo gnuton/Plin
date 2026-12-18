@@ -74,6 +74,11 @@ required_scripts=(
   scripts/ci/test-web.sh
   scripts/ci/test-feed.sh
   scripts/ci/test-daemon.sh
+  scripts/ci/check-docs-links.sh
+  scripts/ci/lint-workflows.sh
+  scripts/ci/check-test-inventory.sh
+  scripts/ci/release-guard.sh
+  scripts/ci/verify.sh
   scripts/ci/generate-notices.sh
   scripts/ci/build-release.sh
   scripts/ci/package-loop.sh
@@ -443,5 +448,320 @@ if data.get("valid") is not True:
     raise SystemExit("fixture feed validation did not report valid=true")
 PY
 echo "PASS: plin feed validate fixture feed with test-only keys"
+
+# Release tag/dispatch guard tests in a temp git repository with origin/main.
+guard_root="${TMP_ROOT}/guard-repo"
+mkdir -p "${guard_root}/rust"
+git init -q -b main "${guard_root}"
+git -C "${guard_root}" config user.name "Plin Script Tests"
+git -C "${guard_root}" config user.email "script-tests@plin.invalid"
+cat > "${guard_root}/rust/Cargo.toml" <<'EOF'
+[workspace]
+members = []
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+EOF
+git -C "${guard_root}" add rust/Cargo.toml
+git -C "${guard_root}" commit -q -m "initial"
+guard_main_sha="$(git -C "${guard_root}" rev-parse HEAD)"
+git -C "${guard_root}" update-ref refs/remotes/origin/main "${guard_main_sha}"
+git -C "${guard_root}" checkout -q -b side
+printf 'side branch only\n' > "${guard_root}/side.txt"
+git -C "${guard_root}" add side.txt
+git -C "${guard_root}" commit -q -m "side commit"
+guard_side_sha="$(git -C "${guard_root}" rev-parse HEAD)"
+git -C "${guard_root}" checkout -q main
+
+run_guard() {
+  local name="$1"
+  shift
+  guard_output="${TMP_ROOT}/guard-${name}.github-output"
+  : > "${guard_output}"
+  (
+    cd "${guard_root}"
+    GITHUB_OUTPUT="${guard_output}" env -u DRY_RUN "$@" bash "${REPO_ROOT}/scripts/ci/release-guard.sh"
+  ) >"${TMP_ROOT}/guard-${name}.out" 2>&1
+}
+
+assert_guard_output() {
+  local gh_file="$1"
+  shift
+  local expected
+  for expected in "$@"; do
+    grep -qxF "${expected}" "${gh_file}" \
+      || die "release-guard output missing '${expected}' in ${gh_file}"
+  done
+}
+
+if ! run_guard push-alpha EVENT_NAME=push REF_TYPE=tag REF_NAME=v0.1.0-alpha.1 SHA="${guard_main_sha}"; then
+  cat "${TMP_ROOT}/guard-push-alpha.out" >&2
+  die "release-guard rejected valid push tag on main"
+fi
+assert_guard_output "${guard_output}" \
+  "publish=true" "version=0.1.0-alpha.1" "tag=v0.1.0-alpha.1" \
+  "prerelease=true" "is_tag=true"
+echo "PASS: release-guard accepts valid push tag on origin/main (publish=true, prerelease=true)"
+
+if run_guard push-bad-tag EVENT_NAME=push REF_TYPE=tag REF_NAME=v0.1 SHA="${guard_main_sha}"; then
+  die "release-guard accepted malformed tag v0.1"
+fi
+grep -q 'invalid release tag' "${TMP_ROOT}/guard-push-bad-tag.out" \
+  || die "release-guard malformed-tag error was not actionable"
+echo "PASS: release-guard rejects malformed tag"
+
+if run_guard push-version-mismatch EVENT_NAME=push REF_TYPE=tag REF_NAME=v0.1.0-alpha.2 SHA="${guard_main_sha}"; then
+  die "release-guard accepted tag version mismatch"
+fi
+grep -q 'does not match workspace version' "${TMP_ROOT}/guard-push-version-mismatch.out" \
+  || die "release-guard version-mismatch error was not actionable"
+echo "PASS: release-guard rejects workspace version mismatch"
+
+if run_guard push-unreachable EVENT_NAME=push REF_TYPE=tag REF_NAME=v0.1.0-alpha.1 SHA="${guard_side_sha}"; then
+  die "release-guard accepted tag commit not reachable from origin/main"
+fi
+grep -q 'not reachable from origin/main' "${TMP_ROOT}/guard-push-unreachable.out" \
+  || die "release-guard ancestry error was not actionable"
+echo "PASS: release-guard rejects commit not reachable from origin/main"
+
+git -C "${guard_root}" update-ref -d refs/remotes/origin/main
+if run_guard push-missing-main EVENT_NAME=push REF_TYPE=tag REF_NAME=v0.1.0-alpha.1 SHA="${guard_main_sha}"; then
+  die "release-guard passed without origin/main ref"
+fi
+grep -q 'origin/main ref is missing' "${TMP_ROOT}/guard-push-missing-main.out" \
+  || die "release-guard missing-origin/main error was not actionable"
+git -C "${guard_root}" update-ref refs/remotes/origin/main "${guard_main_sha}"
+echo "PASS: release-guard fails clearly when origin/main is missing"
+
+if ! run_guard dispatch-branch-default EVENT_NAME=workflow_dispatch REF_TYPE=branch REF_NAME=main SHA="${guard_main_sha}"; then
+  cat "${TMP_ROOT}/guard-dispatch-branch-default.out" >&2
+  die "release-guard rejected workflow_dispatch branch with default dry_run"
+fi
+assert_guard_output "${guard_output}" \
+  "publish=false" "version=0.1.0-alpha.1" "tag=" "prerelease=true" "is_tag=false"
+echo "PASS: release-guard allows workflow_dispatch branch dry-run (default true, publish=false)"
+
+if run_guard dispatch-branch-false EVENT_NAME=workflow_dispatch REF_TYPE=branch REF_NAME=main SHA="${guard_main_sha}" DRY_RUN=false; then
+  die "release-guard allowed branch dispatch with dry_run=false"
+fi
+grep -q 'requires a valid v\* tag ref' "${TMP_ROOT}/guard-dispatch-branch-false.out" \
+  || die "release-guard branch dry_run=false error was not actionable"
+echo "PASS: release-guard rejects workflow_dispatch branch with dry_run=false"
+
+if ! run_guard dispatch-tag-default EVENT_NAME=workflow_dispatch REF_TYPE=tag REF_NAME=v0.1.0-alpha.1 SHA="${guard_main_sha}"; then
+  cat "${TMP_ROOT}/guard-dispatch-tag-default.out" >&2
+  die "release-guard rejected tag dispatch with default dry_run"
+fi
+assert_guard_output "${guard_output}" \
+  "publish=false" "version=0.1.0-alpha.1" "tag=v0.1.0-alpha.1" "prerelease=true" "is_tag=true"
+echo "PASS: release-guard tag dispatch dry-run true runs tag checks and publish=false"
+
+if ! run_guard dispatch-tag-publish EVENT_NAME=workflow_dispatch REF_TYPE=tag REF_NAME=v0.1.0-alpha.1 SHA="${guard_main_sha}" DRY_RUN=false; then
+  cat "${TMP_ROOT}/guard-dispatch-tag-publish.out" >&2
+  die "release-guard rejected tag dispatch with dry_run=false"
+fi
+assert_guard_output "${guard_output}" \
+  "publish=true" "version=0.1.0-alpha.1" "tag=v0.1.0-alpha.1" "prerelease=true" "is_tag=true"
+echo "PASS: release-guard tag dispatch dry_run=false sets publish=true"
+
+if ! run_guard dispatch-branch-true EVENT_NAME=workflow_dispatch REF_TYPE=branch REF_NAME=feature/test SHA="${guard_main_sha}" DRY_RUN=true; then
+  cat "${TMP_ROOT}/guard-dispatch-branch-true.out" >&2
+  die "release-guard rejected workflow_dispatch branch dry_run=true"
+fi
+assert_guard_output "${guard_output}" "publish=false" "tag=" "is_tag=false"
+echo "PASS: release-guard accepts workflow_dispatch branch dry_run=true"
+
+sed -i 's/version = "0.1.0-alpha.1"/version = "0.1.0"/' "${guard_root}/rust/Cargo.toml"
+if ! run_guard push-stable EVENT_NAME=push REF_TYPE=tag REF_NAME=v0.1.0 SHA="${guard_main_sha}"; then
+  cat "${TMP_ROOT}/guard-push-stable.out" >&2
+  die "release-guard rejected valid stable push tag"
+fi
+assert_guard_output "${guard_output}" \
+  "publish=true" "version=0.1.0" "tag=v0.1.0" "prerelease=false" "is_tag=true"
+echo "PASS: release-guard sets prerelease=false for non-prerelease version"
+
+# Documentation link checker tests with temp fixtures.
+docs_fixture="${TMP_ROOT}/docs-fixture"
+mkdir -p "${docs_fixture}/docs"
+cat > "${docs_fixture}/docs/target.md" <<'EOF'
+# Target
+
+## Section
+
+Target content.
+EOF
+cat > "${docs_fixture}/docs/guide.md" <<'EOF'
+# Guide
+
+[ok](target.md)
+[with anchor](target.md#section)
+[anchor only](#guide)
+[external](https://example.invalid/readme#frag)
+[email](mailto:docs@example.invalid)
+
+Inline code must be ignored: `[broken](missing-inline.md)`.
+
+```markdown
+[broken](missing-fenced.md)
+```
+EOF
+if ! bash scripts/ci/check-docs-links.sh --root "${docs_fixture}" \
+  >"${TMP_ROOT}/docs-links-good.out" 2>&1; then
+  cat "${TMP_ROOT}/docs-links-good.out" >&2
+  die "check-docs-links.sh rejected valid fixture links"
+fi
+grep -q 'check-docs-links: PASS' "${TMP_ROOT}/docs-links-good.out" \
+  || die "check-docs-links.sh positive output missing PASS"
+echo "PASS: check-docs-links.sh accepts relative links and ignores code/http/mailto/anchors"
+
+cat >> "${docs_fixture}/docs/guide.md" <<'EOF'
+
+[broken file](missing.md)
+![broken image](assets/missing.png)
+EOF
+if bash scripts/ci/check-docs-links.sh --root "${docs_fixture}" \
+  >"${TMP_ROOT}/docs-links-bad.out" 2>&1; then
+  die "check-docs-links.sh accepted broken relative links"
+fi
+grep -q 'docs/guide.md:' "${TMP_ROOT}/docs-links-bad.out" \
+  || die "check-docs-links.sh failure did not name the source file"
+grep -q 'missing.md' "${TMP_ROOT}/docs-links-bad.out" \
+  || die "check-docs-links.sh failure did not list missing.md"
+grep -q 'assets/missing.png' "${TMP_ROOT}/docs-links-bad.out" \
+  || die "check-docs-links.sh failure did not list assets/missing.png"
+if grep -q 'missing-fenced.md\|missing-inline.md' "${TMP_ROOT}/docs-links-bad.out"; then
+  die "check-docs-links.sh checked links inside code blocks or inline code"
+fi
+echo "PASS: check-docs-links.sh reports broken files/images and skips code content"
+
+# Test inventory parity negative fixtures.
+inventory_fixture="${TMP_ROOT}/inventory-fixture"
+make_inventory_fixture() {
+  rm -rf "${inventory_fixture}"
+  mkdir -p "${inventory_fixture}/docs" "${inventory_fixture}/.github/workflows" "${inventory_fixture}/scripts/ci"
+  cp docs/05-ci-cd-and-verification.md "${inventory_fixture}/docs/"
+  cp .github/workflows/ci.yml .github/workflows/release.yml "${inventory_fixture}/.github/workflows/"
+  cp -a scripts/ci/. "${inventory_fixture}/scripts/ci/"
+  chmod +x "${inventory_fixture}/scripts/ci/"*.sh
+}
+make_inventory_fixture
+if ! bash scripts/ci/check-test-inventory.sh --root "${inventory_fixture}" \
+  >"${TMP_ROOT}/inventory-good.out" 2>&1; then
+  cat "${TMP_ROOT}/inventory-good.out" >&2
+  die "check-test-inventory.sh rejected valid fixture copy"
+fi
+echo "PASS: check-test-inventory.sh accepts registered inventory/workflow fixture"
+
+make_inventory_fixture
+sed -i 's|run: bash scripts/ci/test-feed.sh|run: "true"|' "${inventory_fixture}/.github/workflows/ci.yml"
+if bash scripts/ci/check-test-inventory.sh --root "${inventory_fixture}" \
+  >"${TMP_ROOT}/inventory-missing-ci.out" 2>&1; then
+  die "check-test-inventory.sh missed a TI script removed from ci.yml"
+fi
+grep -q 'TI-10' "${TMP_ROOT}/inventory-missing-ci.out" \
+  || die "inventory missing-CI failure did not identify TI-10"
+grep -q 'test-feed.sh' "${TMP_ROOT}/inventory-missing-ci.out" \
+  || die "inventory missing-CI failure did not identify test-feed.sh"
+echo "PASS: check-test-inventory.sh rejects TI script missing from its CI job"
+
+make_inventory_fixture
+sed -i 's|run: bash scripts/ci/check-docs-links.sh|run: bash scripts/ci/check-docs-links.sh \&\& bash scripts/ci/unregistered-helper.sh|' \
+  "${inventory_fixture}/.github/workflows/ci.yml"
+if bash scripts/ci/check-test-inventory.sh --root "${inventory_fixture}" \
+  >"${TMP_ROOT}/inventory-unregistered.out" 2>&1; then
+  die "check-test-inventory.sh missed unregistered workflow script invocation"
+fi
+grep -q 'unregistered script scripts/ci/unregistered-helper.sh' "${TMP_ROOT}/inventory-unregistered.out" \
+  || die "inventory unregistered failure did not identify the script"
+echo "PASS: check-test-inventory.sh rejects unregistered scripts/ci invocation"
+
+make_inventory_fixture
+python3 - "${inventory_fixture}/docs/05-ci-cd-and-verification.md" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+out = []
+for line in path.read_text(encoding="utf-8").splitlines():
+    if line.startswith("| TI-11 |"):
+        cells = line.split("|")
+        cells[4] = " `feed` "
+        line = "|".join(cells)
+    out.append(line)
+path.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+if bash scripts/ci/check-test-inventory.sh --root "${inventory_fixture}" \
+  >"${TMP_ROOT}/inventory-wrong-job.out" 2>&1; then
+  die "check-test-inventory.sh missed wrong workflow job in inventory row"
+fi
+grep -q 'TI-11' "${TMP_ROOT}/inventory-wrong-job.out" \
+  || die "inventory wrong-job failure did not identify TI-11"
+grep -q "not invoked by CI job 'feed'" "${TMP_ROOT}/inventory-wrong-job.out" \
+  || die "inventory wrong-job failure did not explain the mismatch"
+echo "PASS: check-test-inventory.sh rejects wrong TI workflow job"
+
+make_inventory_fixture
+chmod -x "${inventory_fixture}/scripts/ci/test-daemon.sh"
+if bash scripts/ci/check-test-inventory.sh --root "${inventory_fixture}" \
+  >"${TMP_ROOT}/inventory-non-exec.out" 2>&1; then
+  die "check-test-inventory.sh accepted a non-executable TI script"
+fi
+grep -q 'not executable: scripts/ci/test-daemon.sh' "${TMP_ROOT}/inventory-non-exec.out" \
+  || die "inventory non-executable failure was not actionable"
+echo "PASS: check-test-inventory.sh rejects non-executable local scripts"
+
+# Workflow lint tests with real pinned actionlint on good/bad temp fixtures and
+# a corrupted-cache checksum failure.
+lint_fixture_good="${TMP_ROOT}/lint-fixture-good"
+mkdir -p "${lint_fixture_good}/.github/workflows"
+cat > "${lint_fixture_good}/.github/workflows/good.yml" <<'EOF'
+name: Good
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hello
+EOF
+if ! bash scripts/ci/lint-workflows.sh --root "${lint_fixture_good}" \
+  >"${TMP_ROOT}/lint-good.out" 2>&1; then
+  cat "${TMP_ROOT}/lint-good.out" >&2
+  die "lint-workflows.sh rejected a valid workflow fixture"
+fi
+grep -q 'lint-workflows: PASS' "${TMP_ROOT}/lint-good.out" \
+  || die "lint-workflows.sh positive output missing PASS"
+echo "PASS: lint-workflows.sh runs pinned actionlint and accepts a valid workflow"
+
+corrupt_cache="${TMP_ROOT}/actionlint-corrupt-cache"
+mkdir -p "${corrupt_cache}/v1.7.12"
+printf 'corrupted actionlint cache fixture\n' > "${corrupt_cache}/v1.7.12/actionlint"
+chmod 0755 "${corrupt_cache}/v1.7.12/actionlint"
+if ACTIONLINT_CACHE_DIR="${corrupt_cache}" bash scripts/ci/lint-workflows.sh \
+  --root "${lint_fixture_good}" >"${TMP_ROOT}/lint-corrupt.out" 2>&1; then
+  die "lint-workflows.sh accepted a corrupted cached actionlint binary"
+fi
+grep -q 'SHA-256 mismatch' "${TMP_ROOT}/lint-corrupt.out" \
+  || die "lint-workflows.sh corrupted-cache error was not clear"
+echo "PASS: lint-workflows.sh verifies cached actionlint checksum and fails clearly"
+
+lint_fixture_bad="${TMP_ROOT}/lint-fixture-bad"
+mkdir -p "${lint_fixture_bad}/.github/workflows"
+cat > "${lint_fixture_bad}/.github/workflows/bad.yml" <<'EOF'
+name: Bad
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hello
+        unknown-key: true
+EOF
+if bash scripts/ci/lint-workflows.sh --root "${lint_fixture_bad}" \
+  >"${TMP_ROOT}/lint-bad.out" 2>&1; then
+  die "lint-workflows.sh failed to detect an intentionally invalid workflow"
+fi
+grep -q 'unknown-key' "${TMP_ROOT}/lint-bad.out" \
+  || die "lint-workflows.sh bad-workflow failure did not report actionlint finding"
+echo "PASS: lint-workflows.sh detects intentional bad workflow in temp fixture"
 
 echo "test-scripts: all script tests and CLI smoke tests passed"
