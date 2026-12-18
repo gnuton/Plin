@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
@@ -9,7 +10,7 @@ use plin_open_tables::{
     encode_lower_hex, load_verified_manifest, sha256_hex, sign_feed, verify_manifest_bytes,
     Compatibility, DownloadContext, Feed, FeedEntry, FeedError, FeedStore, FixtureReply,
     FixtureTransport, Limits, NetworkPolicy, SignerKey, SigningKey, StaticResolver,
-    TestLoopbackTransport, TrustStore,
+    TestLoopbackTransport, Transport, TransportRequest, TransportResponse, TrustStore,
 };
 use sha2::{Digest, Sha256};
 
@@ -140,11 +141,47 @@ fn install_fixture(
     trust: &TrustStore,
     auto: bool,
 ) -> Result<plin_open_tables::InstallOutcome, FeedError> {
+    install_with_transport(store, manifest, entry_id, transport, trust, auto)
+}
+
+fn install_with_transport(
+    store: &FeedStore,
+    manifest: &Path,
+    entry_id: &str,
+    transport: &dyn Transport,
+    trust: &TrustStore,
+    auto: bool,
+) -> Result<plin_open_tables::InstallOutcome, FeedError> {
     let policy = NetworkPolicy::production();
     let limits = Limits::default();
     let resolver = public_resolver();
     let context = DownloadContext::new(&policy, &limits, &resolver, transport);
     store.install(manifest, entry_id, &context, trust, auto)
+}
+
+struct CallbackTransport<F: Fn()> {
+    inner: FixtureTransport,
+    on_fetch: F,
+    fired: Cell<bool>,
+}
+
+impl<F: Fn()> CallbackTransport<F> {
+    fn new(inner: FixtureTransport, on_fetch: F) -> Self {
+        Self {
+            inner,
+            on_fetch,
+            fired: Cell::new(false),
+        }
+    }
+}
+
+impl<F: Fn()> Transport for CallbackTransport<F> {
+    fn fetch(&self, request: &TransportRequest) -> Result<TransportResponse, FeedError> {
+        if !self.fired.replace(true) {
+            (self.on_fetch)();
+        }
+        self.inner.fetch(request)
+    }
 }
 
 fn sha256_file(path: &Path) -> String {
@@ -2054,22 +2091,338 @@ fn uninstall_symlink_safety_and_stale_staging_and_locking() {
     assert_eq!(removed, 2);
     assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
 
-    // Lock file with live process pid makes mutations busy; stale lock from a
-    // dead pid is cleaned up.
+    // The advisory lock file is persistent and its contents are irrelevant;
+    // stale PID-like contents must not block acquisition.
     let lock_path = store.feed_dir().join(".feed.lock");
-    fs::write(&lock_path, format!("{}\n", std::process::id())).unwrap();
-    assert!(matches!(
-        store.enable(true, true),
-        Err(FeedError::FeedBusy { .. })
-    ));
-    assert!(store.cleanup_stale_staging().is_err());
-    fs::write(&lock_path, "4294967295\n1970-01-01T00:00:00Z\n").unwrap();
-    let state = store.enable(true, true).unwrap();
-    assert!(state.enabled);
-    assert!(
-        !lock_path.exists(),
-        "lock file must be removed after operation"
+    assert!(lock_path.is_file(), "lock file is persistent");
+    let live_pid = format!("{}\n", std::process::id());
+    for contents in [
+        "",
+        "not-a-pid\n",
+        live_pid.as_str(),
+        "4294967295\n1970-01-01T00:00:00Z\n",
+    ] {
+        fs::write(&lock_path, contents).unwrap();
+        let state = store.enable(true, true).unwrap();
+        assert!(state.enabled);
+        assert!(lock_path.is_file(), "lock file is never unlinked");
+    }
+}
+
+#[test]
+fn symlink_swap_of_entry_dir_during_fetch_is_rejected_without_outside_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let store = FeedStore::new(&data_dir);
+    store.enable(true, false).unwrap();
+    let trust = fixture_trust();
+    let manifest = write_feed(
+        temp.path(),
+        "feed.json",
+        &signed_fixture_feed(1, PAYLOAD, TABLE_URL),
     );
+    let target_dir = data_dir.join("library/open-tables/org.plin.demo-table");
+    fs::create_dir_all(&target_dir).unwrap();
+    let info = target_dir.join(".info");
+    fs::write(&info, b"sentinel-entry-info").unwrap();
+    let victim = temp.path().join("victim");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("keep.txt"), b"victim-keep").unwrap();
+    let moved = target_dir.with_file_name("org.plin.demo-table-probe-moved");
+    let state_before = fs::read(store.state_file()).unwrap();
+    let target_clone = target_dir.clone();
+    let moved_clone = moved.clone();
+    let victim_clone = victim.clone();
+    let transport = CallbackTransport::new(fixture_transport_for(TABLE_URL, PAYLOAD), move || {
+        fs::rename(&target_clone, &moved_clone).unwrap();
+        std::os::unix::fs::symlink(&victim_clone, &target_clone).unwrap();
+    });
+    let error = install_with_transport(
+        &store,
+        &manifest,
+        "org.plin.demo-table",
+        &transport,
+        &trust,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            FeedError::SymlinkRejected { .. } | FeedError::UnsafePath { .. }
+        ),
+        "unexpected error: {error}"
+    );
+    // Victim directory is untouched: no writes, new files, or deletes.
+    assert_eq!(fs::read_dir(&victim).unwrap().count(), 1);
+    assert_eq!(fs::read(victim.join("keep.txt")).unwrap(), b"victim-keep");
+    // Existing `.info` sentinel is untouched; no table/temp file was placed
+    // next to it.
+    assert_eq!(
+        fs::read(moved.join(".info")).unwrap(),
+        b"sentinel-entry-info"
+    );
+    let moved_names: Vec<String> = fs::read_dir(&moved)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(moved_names, vec![".info"]);
+    assert_eq!(fs::read(store.state_file()).unwrap(), state_before);
+    assert!(store.installed().unwrap().entries.is_empty());
+    assert!(!store.provenance_path("org.plin.demo-table").exists());
+    assert_eq!(fs::read_dir(store.staging_dir()).unwrap().count(), 0);
+}
+
+#[test]
+fn symlink_swap_of_provenance_dir_during_fetch_is_rejected_without_outside_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let store = FeedStore::new(&data_dir);
+    store.enable(true, false).unwrap();
+    let trust = fixture_trust();
+    let manifest = write_feed(
+        temp.path(),
+        "feed.json",
+        &signed_fixture_feed(1, PAYLOAD, TABLE_URL),
+    );
+    let victim = temp.path().join("victim");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("keep.txt"), b"victim-keep").unwrap();
+    let state_before = fs::read(store.state_file()).unwrap();
+    let provenance_swap = store.provenance_dir();
+    let victim_clone = victim.clone();
+    let transport = CallbackTransport::new(fixture_transport_for(TABLE_URL, PAYLOAD), move || {
+        std::os::unix::fs::symlink(&victim_clone, &provenance_swap).unwrap();
+    });
+    let error = install_with_transport(
+        &store,
+        &manifest,
+        "org.plin.demo-table",
+        &transport,
+        &trust,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            FeedError::SymlinkRejected { .. } | FeedError::UnsafePath { .. }
+        ),
+        "unexpected error: {error}"
+    );
+    assert_eq!(fs::read_dir(&victim).unwrap().count(), 1);
+    assert_eq!(fs::read(victim.join("keep.txt")).unwrap(), b"victim-keep");
+    assert!(!data_dir
+        .join("library/open-tables/org.plin.demo-table")
+        .exists());
+    assert_eq!(fs::read(store.state_file()).unwrap(), state_before);
+    assert!(store.installed().unwrap().entries.is_empty());
+    assert_eq!(fs::read_dir(store.staging_dir()).unwrap().count(), 0);
+}
+
+#[test]
+fn symlink_swap_of_library_parent_during_fetch_is_rejected_without_outside_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let store = FeedStore::new(&data_dir);
+    store.enable(true, false).unwrap();
+    let trust = fixture_trust();
+    let manifest = write_feed(
+        temp.path(),
+        "feed.json",
+        &signed_fixture_feed(1, PAYLOAD, TABLE_URL),
+    );
+    let victim = temp.path().join("victim");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("keep.txt"), b"victim-keep").unwrap();
+    let open_tables = data_dir.join("library/open-tables");
+    let moved_open_tables = data_dir.join("library/open-tables-probe-moved");
+    let state_before = fs::read(store.state_file()).unwrap();
+    let victim_clone = victim.clone();
+    let moved_clone = moved_open_tables.clone();
+    let transport = CallbackTransport::new(fixture_transport_for(TABLE_URL, PAYLOAD), move || {
+        fs::rename(&open_tables, &moved_clone).unwrap();
+        std::os::unix::fs::symlink(&victim_clone, &open_tables).unwrap();
+    });
+    let error = install_with_transport(
+        &store,
+        &manifest,
+        "org.plin.demo-table",
+        &transport,
+        &trust,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            FeedError::SymlinkRejected { .. } | FeedError::UnsafePath { .. }
+        ),
+        "unexpected error: {error}"
+    );
+    assert_eq!(fs::read_dir(&victim).unwrap().count(), 1);
+    assert_eq!(fs::read(victim.join("keep.txt")).unwrap(), b"victim-keep");
+    assert_eq!(fs::read(store.state_file()).unwrap(), state_before);
+    assert!(store.installed().unwrap().entries.is_empty());
+    assert!(!store.provenance_path("org.plin.demo-table").exists());
+    assert_eq!(fs::read_dir(store.staging_dir()).unwrap().count(), 0);
+    // Any Plin-created entry directory in the moved original tree was cleaned
+    // up safely without touching the symlink target.
+    assert!(!moved_open_tables.join("org.plin.demo-table").exists());
+}
+
+#[test]
+fn symlink_swap_during_update_is_rejected_and_preserves_installed_state_and_info() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let store = FeedStore::new(&data_dir);
+    store.enable(true, true).unwrap();
+    let trust = fixture_trust();
+    let signer = fixture_signer(1);
+    let target_dir = data_dir.join("library/open-tables/org.plin.demo-table");
+    fs::create_dir_all(&target_dir).unwrap();
+    let info = target_dir.join(".info");
+    fs::write(&info, b"update-probe-info-sentinel").unwrap();
+
+    let first_manifest = write_feed(
+        temp.path(),
+        "first.json",
+        &signed_fixture_feed(1, PAYLOAD, TABLE_URL),
+    );
+    let first_transport = fixture_transport_for(TABLE_URL, PAYLOAD);
+    let first = install_fixture(
+        &store,
+        &first_manifest,
+        "org.plin.demo-table",
+        &first_transport,
+        &trust,
+        false,
+    )
+    .unwrap();
+    let state_before = fs::read(store.state_file()).unwrap();
+    let installed_before = fs::read(store.installed_file()).unwrap();
+    let prov_before = fs::read(store.provenance_path("org.plin.demo-table")).unwrap();
+
+    let new_payload = b"PLIN-UPDATE-PROBE-NEW-PAYLOAD";
+    let new_url = "https://fixtures.example/tables/demo-table-1.3.0.vpx";
+    let mut update_feed = base_feed(
+        2,
+        vec![base_entry(
+            "org.plin.demo-table",
+            new_url,
+            new_payload,
+            "1.3.0",
+        )],
+    );
+    sign_feed(&mut update_feed, signer.signing_key(), signer.key_id()).unwrap();
+    let update_manifest = write_feed(temp.path(), "update.json", &update_feed);
+    let victim = temp.path().join("victim");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("keep.txt"), b"victim-keep").unwrap();
+    let moved = target_dir.with_file_name("org.plin.demo-table-update-probe-moved");
+    let target_clone = target_dir.clone();
+    let moved_clone = moved.clone();
+    let victim_clone = victim.clone();
+    let transport =
+        CallbackTransport::new(fixture_transport_for(new_url, new_payload), move || {
+            fs::rename(&target_clone, &moved_clone).unwrap();
+            std::os::unix::fs::symlink(&victim_clone, &target_clone).unwrap();
+        });
+    let error = install_with_transport(
+        &store,
+        &update_manifest,
+        "org.plin.demo-table",
+        &transport,
+        &trust,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            FeedError::SymlinkRejected { .. } | FeedError::UnsafePath { .. }
+        ),
+        "unexpected error: {error}"
+    );
+    assert_eq!(fs::read_dir(&victim).unwrap().count(), 1);
+    assert_eq!(fs::read(victim.join("keep.txt")).unwrap(), b"victim-keep");
+    assert_eq!(
+        fs::read(moved.join(".info")).unwrap(),
+        b"update-probe-info-sentinel"
+    );
+    assert!(moved.join("demo-table-1.2.0.vpx").is_file());
+    assert_eq!(
+        fs::read(moved.join("demo-table-1.2.0.vpx")).unwrap(),
+        PAYLOAD
+    );
+    assert_eq!(fs::read(store.state_file()).unwrap(), state_before);
+    assert_eq!(fs::read(store.installed_file()).unwrap(), installed_before);
+    assert_eq!(
+        fs::read(store.provenance_path("org.plin.demo-table")).unwrap(),
+        prov_before
+    );
+    assert_eq!(
+        store.installed().unwrap().entries["org.plin.demo-table"].version,
+        "1.2.0"
+    );
+    assert_eq!(
+        fs::read(&first.path).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(fs::read_dir(store.staging_dir()).unwrap().count(), 0);
+}
+
+#[test]
+fn feed_lock_is_held_for_whole_install_and_released_on_drop() {
+    struct ContentionTransport<'a> {
+        inner: FixtureTransport,
+        store: &'a FeedStore,
+        result: RefCell<Option<Result<usize, FeedError>>>,
+    }
+    impl Transport for ContentionTransport<'_> {
+        fn fetch(&self, request: &TransportRequest) -> Result<TransportResponse, FeedError> {
+            if self.result.borrow().is_none() {
+                let outcome = self.store.cleanup_stale_staging();
+                *self.result.borrow_mut() = Some(outcome);
+            }
+            self.inner.fetch(request)
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let store = FeedStore::new(&data_dir);
+    store.enable(true, false).unwrap();
+    let trust = fixture_trust();
+    let manifest = write_feed(
+        temp.path(),
+        "feed.json",
+        &signed_fixture_feed(1, PAYLOAD, TABLE_URL),
+    );
+    let transport = ContentionTransport {
+        inner: fixture_transport_for(TABLE_URL, PAYLOAD),
+        store: &store,
+        result: RefCell::new(None),
+    };
+    install_with_transport(
+        &store,
+        &manifest,
+        "org.plin.demo-table",
+        &transport,
+        &trust,
+        false,
+    )
+    .unwrap();
+    let result = transport.result.borrow();
+    assert!(
+        matches!(result.as_ref().unwrap(), Err(FeedError::FeedBusy { .. })),
+        "install must hold the feed lock across fetch/activation: {result:?}"
+    );
+    drop(result);
+    // Once install returned, dropping its guard released flock; the same
+    // persistent lock file can be acquired again.
+    assert_eq!(store.cleanup_stale_staging().unwrap(), 0);
+    assert!(store.feed_dir().join(".feed.lock").is_file());
 }
 
 #[test]

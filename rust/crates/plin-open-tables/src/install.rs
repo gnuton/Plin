@@ -1,16 +1,28 @@
 //! Feed opt-in state, locked staged atomic install, provenance records, and
 //! safe uninstall under `<data_dir>/feed/` and `<data_dir>/library/open-tables/`.
+//!
+//! Security model: all Plin-managed directories are pinned with
+//! `O_DIRECTORY | O_NOFOLLOW` file descriptors before downloads/activation;
+//! all activation, provenance, state, and rollback operations use `*at`
+//! syscalls against those pinned descriptors (`renameat`, `unlinkat`,
+//! `openat`, `statat`, `fsync`). Directory identity is revalidated before
+//! activation and metadata writes so a concurrently swapped symlink parent is
+//! rejected without writing or deleting through the swapped path. The feed lock
+//! is a persistent file protected by an advisory `flock`; the kernel releases
+//! it on descriptor close/crash and the file is never unlinked.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::download::{verify_regular_file, DownloadContext};
+use crate::dirfs::{self, AdvisoryFileLock, PinnedDir};
+use crate::download::DownloadContext;
 use crate::encoding::{encode_lower_hex, is_lower_hex};
 use crate::error::FeedError;
 use crate::keys::TrustStore;
@@ -228,27 +240,46 @@ impl FeedStore {
     /// Reads state without creating or modifying any files. Missing state is
     /// the default disabled state.
     pub fn state(&self) -> Result<FeedState, FeedError> {
-        self.read_state()
+        match self.open_existing_feed()? {
+            Some((_data, feed)) => self.read_state_from(&feed),
+            None => Ok(FeedState::default()),
+        }
     }
 
     /// Reads installed records without creating or modifying any files.
     pub fn installed(&self) -> Result<InstalledState, FeedError> {
-        self.read_installed()
+        match self.open_existing_feed()? {
+            Some((_data, feed)) => self.read_installed_from(&feed),
+            None => Ok(InstalledState::default()),
+        }
     }
 
     /// Read-only status snapshot; no network and no writes.
     pub fn status(&self) -> Result<FeedStatus, FeedError> {
-        let state = self.read_state()?;
-        let installed = self.read_installed()?;
-        Ok(FeedStatus {
-            schema: FEED_STATE_SCHEMA,
-            enabled: state.enabled,
-            automation_enabled: state.automation_enabled,
-            policy_accepted: state.policy_accepted,
-            accepted_policy_at: state.accepted_policy_at,
-            last_feeds: state.feeds,
-            installed: installed.entries.into_values().collect(),
-        })
+        match self.open_existing_feed()? {
+            None => Ok(FeedStatus {
+                schema: FEED_STATE_SCHEMA,
+                enabled: false,
+                automation_enabled: false,
+                policy_accepted: false,
+                accepted_policy_at: None,
+                last_feeds: BTreeMap::new(),
+                installed: Vec::new(),
+            }),
+            Some((_data, feed)) => {
+                let state = self.read_state_from(&feed)?;
+                let installed = self.read_installed_from(&feed)?;
+                Ok(FeedStatus {
+                    schema: FEED_STATE_SCHEMA,
+                    enabled: state.enabled,
+                    automation_enabled: state.automation_enabled,
+                    policy_accepted: state.policy_accepted,
+                    accepted_policy_at: state.accepted_policy_at,
+                    last_feeds: state.feeds,
+                    installed: installed.entries.into_values().collect(),
+                })
+            }
+        }
     }
 
     /// Explicit opt-in. Requires `accept_policy = true`.
@@ -256,46 +287,44 @@ impl FeedStore {
         if !accept_policy {
             return Err(FeedError::PolicyNotAccepted);
         }
-        self.ensure_data_and_feed_dirs()?;
-        let _lock = FeedLock::acquire(&self.feed_dir())?;
-        let mut state = self.read_state()?;
+        let (_data, feed) = self.ensure_data_and_feed_dirs()?;
+        let _lock = AdvisoryFileLock::acquire(&feed, LOCK_FILE)?;
+        let mut state = self.read_state_from(&feed)?;
         let now = now_rfc3339();
         state.schema = FEED_STATE_SCHEMA;
         state.enabled = true;
         state.automation_enabled = automation;
         state.policy_accepted = true;
         state.accepted_policy_at = Some(now);
-        self.write_state(&state)?;
-        let _ = self.cleanup_staging_locked();
+        self.write_state_to(&feed, &state)?;
+        let _ = self.cleanup_staging_locked(&feed);
         Ok(state)
     }
 
     /// Turns the feed off; installed entries and version cursors are retained.
     pub fn disable(&self) -> Result<FeedState, FeedError> {
-        if !self.feed_dir().exists() {
+        let Some((_data, feed)) = self.open_existing_feed()? else {
             return Ok(FeedState::default());
-        }
-        self.check_feed_dir_safe()?;
-        let _lock = FeedLock::acquire(&self.feed_dir())?;
-        let mut state = self.read_state()?;
+        };
+        let _lock = AdvisoryFileLock::acquire(&feed, LOCK_FILE)?;
+        let mut state = self.read_state_from(&feed)?;
         state.schema = FEED_STATE_SCHEMA;
         state.enabled = false;
         state.automation_enabled = false;
         state.policy_accepted = false;
         state.accepted_policy_at = None;
-        self.write_state(&state)?;
+        self.write_state_to(&feed, &state)?;
         Ok(state)
     }
 
     /// Removes all stale staging directories. Install/uninstall also perform
     /// this cleanup under the feed lock.
     pub fn cleanup_stale_staging(&self) -> Result<usize, FeedError> {
-        if !self.feed_dir().exists() {
+        let Some((_data, feed)) = self.open_existing_feed()? else {
             return Ok(0);
-        }
-        self.check_feed_dir_safe()?;
-        let _lock = FeedLock::acquire(&self.feed_dir())?;
-        self.cleanup_staging_locked()
+        };
+        let _lock = AdvisoryFileLock::acquire(&feed, LOCK_FILE)?;
+        self.cleanup_staging_locked(&feed)
     }
 
     /// Validates, downloads, verifies, and atomically activates an entry.
@@ -309,7 +338,7 @@ impl FeedStore {
     ) -> Result<InstallOutcome, FeedError> {
         validate_entry_id(entry_id)?;
         // Check opt-in before touching the filesystem or network.
-        let initial_state = self.read_state()?;
+        let initial_state = self.state()?;
         if !initial_state.enabled {
             return Err(FeedError::FeedDisabled);
         }
@@ -317,9 +346,9 @@ impl FeedStore {
             return Err(FeedError::AutomationDisabled);
         }
 
-        self.ensure_data_and_feed_dirs()?;
-        let _lock = FeedLock::acquire(&self.feed_dir())?;
-        let mut state = self.read_state()?;
+        let (data_fd, feed_fd) = self.ensure_data_and_feed_dirs()?;
+        let _lock = AdvisoryFileLock::acquire(&feed_fd, LOCK_FILE)?;
+        let mut state = self.read_state_from(&feed_fd)?;
         if !state.enabled {
             return Err(FeedError::FeedDisabled);
         }
@@ -327,8 +356,8 @@ impl FeedStore {
             return Err(FeedError::AutomationDisabled);
         }
         // Under the exclusive lock, every pre-existing staging entry is stale.
-        let _ = self.cleanup_staging_locked()?;
-        self.ensure_staging_dir()?;
+        let _ = self.cleanup_staging_locked(&feed_fd)?;
+        feed_fd.ensure_child_dir("staging", 0o700)?;
 
         let manifest_bytes = crate::manifest::read_manifest_bytes(manifest_path, context.limits)?;
         let manifest_sha256 = encode_lower_hex(&Sha256::digest(&manifest_bytes));
@@ -358,7 +387,7 @@ impl FeedStore {
             }
         }
 
-        let mut installed = self.read_installed()?;
+        let mut installed = self.read_installed_from(&feed_fd)?;
         let existing = installed.entries.get(entry_id).cloned();
         if let Some(installed_entry) = &existing {
             let installed_version =
@@ -393,147 +422,123 @@ impl FeedStore {
             });
         }
 
-        // Check library path safety and existing destination before download.
-        self.check_library_chain(false)?;
-        let entry_dir = self.entry_dir(entry_id);
-        let final_path = entry_dir.join(&filename);
-        let entry_exists = match fs::symlink_metadata(&entry_dir) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(FeedError::SymlinkRejected { path: entry_dir });
+        // Pin the library directory chain and lookup/create/open the entry
+        // directory with no-follow descriptors *before* downloading. The
+        // descriptors stay pinned across the download and activation.
+        let library_fd = data_fd.ensure_child_dir("library", 0o755)?;
+        let open_tables_fd = library_fd.ensure_child_dir("open-tables", 0o755)?;
+        let mut entry_dir_cleanup: Option<EmptyEntryDirCleanup> = None;
+        let entry_fd = if let Some(installed_entry) = &existing {
+            let Some(fd) = open_tables_fd.open_child_dir(entry_id)? else {
+                return Err(FeedError::InvalidState {
+                    message: format!(
+                        "installed entry `{}` is missing its library directory {}",
+                        installed_entry.entry_id,
+                        open_tables_fd.child_path(entry_id).display()
+                    ),
+                });
+            };
+            let old_name = &installed_entry.filename;
+            if let Some(stat) = fd.stat_child(old_name)? {
+                let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+                if file_type.is_symlink() {
+                    return Err(FeedError::SymlinkRejected {
+                        path: fd.child_path(old_name),
+                    });
                 }
-                if !metadata.file_type().is_dir() {
-                    return Err(FeedError::DestinationExists { path: entry_dir });
+                if !file_type.is_file() {
+                    return Err(FeedError::UnsafePath {
+                        path: fd.child_path(old_name),
+                        reason: "installed table path is not a regular file".to_string(),
+                    });
                 }
-                if existing.is_none() {
-                    // A fresh install may preserve a pre-existing `.info`
-                    // sentinel owned by VPinFE, but rejects any other existing
-                    // destination content.
-                    let entries = fs::read_dir(&entry_dir)
-                        .map_err(|source| FeedError::io(&entry_dir, source))?;
+            }
+            if old_name != &filename {
+                fd.require_absent(&filename)?;
+            } else if let Some(stat) = fd.stat_child(&filename)? {
+                let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+                if file_type.is_symlink() {
+                    return Err(FeedError::SymlinkRejected {
+                        path: fd.child_path(&filename),
+                    });
+                }
+                if !file_type.is_file() {
+                    return Err(FeedError::UnsafePath {
+                        path: fd.child_path(&filename),
+                        reason: "destination table path is not a regular file".to_string(),
+                    });
+                }
+            }
+            fd
+        } else {
+            match open_tables_fd.open_child_dir(entry_id)? {
+                Some(fd) => {
+                    let names = fd.entry_names()?;
                     let mut saw_info = false;
-                    for entry in entries {
-                        let entry = entry.map_err(|source| FeedError::io(&entry_dir, source))?;
-                        let name = entry.file_name();
-                        if name != ".info" {
-                            return Err(FeedError::DestinationExists { path: entry_dir });
+                    for name in names {
+                        if name.as_c_str() != c".info" {
+                            return Err(FeedError::DestinationExists {
+                                path: fd.path().to_path_buf(),
+                            });
                         }
-                        let info_path = entry.path();
-                        let info_meta = fs::symlink_metadata(&info_path)
-                            .map_err(|source| FeedError::io(&info_path, source))?;
-                        if info_meta.file_type().is_symlink() {
-                            return Err(FeedError::SymlinkRejected { path: info_path });
+                        let info_stat =
+                            fd.stat_child(".info")?
+                                .ok_or_else(|| FeedError::InvalidState {
+                                    message: format!(
+                                        ".info sentinel disappeared from {}",
+                                        fd.child_path(".info").display()
+                                    ),
+                                })?;
+                        let file_type = rustix::fs::FileType::from_raw_mode(info_stat.st_mode);
+                        if file_type.is_symlink() {
+                            return Err(FeedError::SymlinkRejected {
+                                path: fd.child_path(".info"),
+                            });
                         }
-                        if !info_meta.file_type().is_file() {
+                        if !file_type.is_file() {
                             return Err(FeedError::UnsafePath {
-                                path: info_path,
+                                path: fd.child_path(".info"),
                                 reason: ".info sentinel is not a regular file".to_string(),
                             });
                         }
                         saw_info = true;
                     }
                     if !saw_info {
-                        return Err(FeedError::DestinationExists { path: entry_dir });
-                    }
-                }
-                true
-            }
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                if let Some(installed_entry) = &existing {
-                    return Err(FeedError::InvalidState {
-                        message: format!(
-                            "installed entry `{}` is missing its library directory {}",
-                            installed_entry.entry_id,
-                            entry_dir.display()
-                        ),
-                    });
-                }
-                false
-            }
-            Err(source) => return Err(FeedError::io(&entry_dir, source)),
-        };
-        if let Some(installed_entry) = &existing {
-            let old_path = entry_dir.join(&installed_entry.filename);
-            match fs::symlink_metadata(&old_path) {
-                Ok(metadata) => {
-                    if metadata.file_type().is_symlink() {
-                        return Err(FeedError::SymlinkRejected { path: old_path });
-                    }
-                    if !metadata.file_type().is_file() {
-                        return Err(FeedError::UnsafePath {
-                            path: old_path,
-                            reason: "installed table path is not a regular file".to_string(),
+                        return Err(FeedError::DestinationExists {
+                            path: fd.path().to_path_buf(),
                         });
                     }
+                    fd.require_absent(&filename)?;
+                    fd
                 }
-                Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => return Err(FeedError::io(&old_path, source)),
-            }
-            if installed_entry.filename != filename {
-                match fs::symlink_metadata(&final_path) {
-                    Ok(metadata) => {
-                        if metadata.file_type().is_symlink() {
-                            return Err(FeedError::SymlinkRejected { path: final_path });
+                None => {
+                    let fd = match open_tables_fd.create_child_dir_new(entry_id, 0o755) {
+                        Ok(fd) => fd,
+                        Err(FeedError::Io { source, .. })
+                            if source.kind() == io::ErrorKind::AlreadyExists =>
+                        {
+                            return Err(FeedError::DestinationExists {
+                                path: open_tables_fd.child_path(entry_id),
+                            })
                         }
-                        return Err(FeedError::DestinationExists { path: final_path });
-                    }
-                    Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-                    Err(source) => return Err(FeedError::io(&final_path, source)),
-                }
-            }
-        } else {
-            match fs::symlink_metadata(&final_path) {
-                Ok(metadata) => {
-                    if metadata.file_type().is_symlink() {
-                        return Err(FeedError::SymlinkRejected { path: final_path });
-                    }
-                    return Err(FeedError::DestinationExists { path: final_path });
-                }
-                Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => return Err(FeedError::io(&final_path, source)),
-            }
-        }
-        let provenance_path = self.provenance_path(entry_id);
-        if existing.is_none() {
-            match fs::symlink_metadata(&provenance_path) {
-                Ok(metadata) => {
-                    if metadata.file_type().is_symlink() {
-                        return Err(FeedError::SymlinkRejected {
-                            path: provenance_path,
-                        });
-                    }
-                    return Err(FeedError::DestinationExists {
-                        path: provenance_path,
+                        Err(error) => return Err(error),
+                    };
+                    entry_dir_cleanup = Some(EmptyEntryDirCleanup {
+                        parent: open_tables_fd.try_clone()?,
+                        name: entry_id.to_string(),
+                        child: fd.try_clone()?,
+                        armed: true,
                     });
+                    fd
                 }
-                Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => return Err(FeedError::io(&provenance_path, source)),
             }
-        }
-        if existing.is_some() {
-            match fs::symlink_metadata(&provenance_path) {
-                Ok(metadata) => {
-                    if metadata.file_type().is_symlink() {
-                        return Err(FeedError::SymlinkRejected {
-                            path: provenance_path,
-                        });
-                    }
-                    if !metadata.file_type().is_file() {
-                        return Err(FeedError::UnsafePath {
-                            path: provenance_path,
-                            reason: "provenance path is not a regular file".to_string(),
-                        });
-                    }
-                }
-                Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => return Err(FeedError::io(&provenance_path, source)),
-            }
-        }
+        };
 
-        // Private staging directory with unique name and 0700 permissions.
-        let staging = self.create_staging_dir()?;
-        let staged_file = staging.path().join(&filename);
-        let downloaded = context.download_entry(&entry, &staged_file)?;
+        // Stage the download in a unique private 0700 directory pinned via
+        // the feed directory descriptor. Download uses the pinned staging
+        // subdirectory path through /proc/self/fd on Linux.
+        let staging = StagingGuard::create(&feed_fd, &filename)?;
+        let downloaded = context.download_entry(&entry, &staging.download_path())?;
         if downloaded.filename != filename
             || downloaded.size_bytes != entry.size_bytes
             || downloaded.sha256 != entry.sha256
@@ -543,43 +548,44 @@ impl FeedStore {
                 actual: downloaded.sha256,
             });
         }
-        let (verified_size, verified_sha) = verify_regular_file(&staged_file)?;
-        if verified_size != entry.size_bytes {
-            return Err(FeedError::SizeMismatch {
-                expected: entry.size_bytes,
-                actual: verified_size,
-            });
-        }
-        if verified_sha != entry.sha256 {
-            return Err(FeedError::ChecksumMismatch {
-                expected: entry.sha256.clone(),
-                actual: verified_sha,
-            });
-        }
+        staging
+            .subdir
+            .verify_regular_file(&filename, entry.size_bytes, &entry.sha256)?;
 
-        // Create library directory chain safely and prepare atomic file
-        // activation. Existing `.info` files (owned by VPinFE) are never
-        // rewritten or removed.
-        self.check_library_chain(true)?;
-        let library_root = self.library_root();
-        let mut dir_cleanup = EmptyDirCleanup::new();
-        if !entry_exists {
-            create_dir_mode(&entry_dir, 0o755)?;
-            let _ = set_dir_mode(&entry_dir, 0o755);
-            dir_cleanup.arm(entry_dir.clone());
+        // Revalidate pinned path components immediately after the download
+        // before creating or writing anything else.
+        data_fd.verify_child_identity("library", &library_fd)?;
+        library_fd.verify_child_identity("open-tables", &open_tables_fd)?;
+        open_tables_fd.verify_child_identity(entry_id, &entry_fd)?;
+        data_fd.verify_child_identity("feed", &feed_fd)?;
+
+        // Pin/create the provenance directory before any activation and use
+        // its descriptor for provenance writes and rollback.
+        let provenance_fd = feed_fd.ensure_child_dir("provenance", 0o700)?;
+        feed_fd.verify_child_identity("provenance", &provenance_fd)?;
+        let provenance_name = format!("{entry_id}.json");
+        if let Some(stat) = provenance_fd.stat_child(&provenance_name)? {
+            let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+            if file_type.is_symlink() {
+                return Err(FeedError::SymlinkRejected {
+                    path: provenance_fd.child_path(&provenance_name),
+                });
+            }
+            if existing.is_none() {
+                return Err(FeedError::DestinationExists {
+                    path: provenance_fd.child_path(&provenance_name),
+                });
+            }
+            if !file_type.is_file() {
+                return Err(FeedError::UnsafePath {
+                    path: provenance_fd.child_path(&provenance_name),
+                    reason: "provenance path is not a regular file".to_string(),
+                });
+            }
         }
-        let incoming = unique_path(&entry_dir, &format!(".incoming-{filename}"))?;
-        move_verified_file(&staged_file, &incoming, entry.size_bytes, &entry.sha256)?;
-        let mut incoming_cleanup = FileCleanup::new();
-        incoming_cleanup.arm(incoming.clone());
-        let (activation_size, activation_sha) = verify_regular_file(&incoming)?;
-        if activation_size != entry.size_bytes || activation_sha != entry.sha256 {
-            return Err(FeedError::ChecksumMismatch {
-                expected: entry.sha256.clone(),
-                actual: activation_sha,
-            });
-        }
-        set_file_mode(&incoming, 0o644)?;
+        let previous_provenance_bytes = provenance_fd.read_file(&provenance_name)?;
+        let previous_installed_bytes = feed_fd.read_file(INSTALLED_FILE)?;
+        let previous_state_bytes = feed_fd.read_file(STATE_FILE)?;
 
         let installed_at = now_rfc3339();
         let relative_path = format!("library/open-tables/{entry_id}/{filename}");
@@ -629,10 +635,6 @@ impl FeedStore {
             }],
         };
 
-        let previous_installed_bytes = read_optional_file(&self.installed_file())?;
-        let previous_state_bytes = read_optional_file(&self.state_file())?;
-        let previous_provenance_bytes = read_optional_file(&provenance_path)?;
-
         installed
             .entries
             .insert(entry_id.to_string(), new_installed_entry);
@@ -648,79 +650,99 @@ impl FeedStore {
         let state_bytes = json_bytes(&state)?;
         let provenance_bytes = json_bytes(&provenance)?;
 
-        // Atomically activate the verified file into the entry directory.
-        // When updating the same filename, preserve the previous file as a
-        // hidden backup until all metadata writes commit so rollback works.
-        let old_path = existing
-            .as_ref()
-            .map(|installed_entry| entry_dir.join(&installed_entry.filename));
-        let same_name = old_path.as_deref() == Some(final_path.as_path());
-        let mut backup_file: Option<PathBuf> = None;
+        // Revalidate every pinned directory path component before activation
+        // so a symlink swap during the download is rejected without touching
+        // the swapped target.
+        data_fd.verify_child_identity("library", &library_fd)?;
+        library_fd.verify_child_identity("open-tables", &open_tables_fd)?;
+        open_tables_fd.verify_child_identity(entry_id, &entry_fd)?;
+        feed_fd.verify_child_identity("provenance", &provenance_fd)?;
+        data_fd.verify_child_identity("feed", &feed_fd)?;
+
+        // Atomically move the verified staged file into the pinned entry
+        // directory under a private incoming name.
+        let incoming_name = unique_name(&format!(".incoming-{filename}"));
+        let mut incoming_cleanup = DirFileCleanup {
+            dir: entry_fd.try_clone()?,
+            name: incoming_name.clone(),
+        };
+        staging.move_file_to(&entry_fd, &incoming_name, entry.size_bytes, &entry.sha256)?;
+        entry_fd.set_child_mode_no_follow(&incoming_name, 0o644)?;
+
+        let old_name = existing.as_ref().map(|record| record.filename.clone());
+        let same_name = old_name.as_deref() == Some(filename.as_str());
+        let mut backup_file: Option<String> = None;
         if same_name {
-            match fs::symlink_metadata(&final_path) {
-                Ok(metadata) => {
-                    if metadata.file_type().is_symlink() {
-                        return Err(FeedError::SymlinkRejected { path: final_path });
-                    }
-                    if !metadata.file_type().is_file() {
-                        return Err(FeedError::UnsafePath {
-                            path: final_path.clone(),
-                            reason: "destination table path is not a regular file".to_string(),
-                        });
-                    }
-                    let backup = unique_path(&entry_dir, &format!(".backup-{filename}"))?;
-                    fs::rename(&final_path, &backup)
-                        .map_err(|source| FeedError::io(&final_path, source))?;
-                    backup_file = Some(backup);
+            if let Some(stat) = entry_fd.stat_child(&filename)? {
+                let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+                if file_type.is_symlink() {
+                    return Err(FeedError::SymlinkRejected {
+                        path: entry_fd.child_path(&filename),
+                    });
                 }
-                Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => return Err(FeedError::io(&final_path, source)),
+                if !file_type.is_file() {
+                    return Err(FeedError::UnsafePath {
+                        path: entry_fd.child_path(&filename),
+                        reason: "destination table path is not a regular file".to_string(),
+                    });
+                }
+                let backup_name = unique_name(&format!(".backup-{filename}"));
+                entry_fd.rename_child(&filename, &backup_name)?;
+                backup_file = Some(backup_name);
             }
         }
-        let rename_result = ensure_absent(&final_path).and_then(|_| {
-            fs::rename(&incoming, &final_path).map_err(|source| FeedError::io(&final_path, source))
-        });
-        if let Err(error) = rename_result {
+        let activate_result = entry_fd
+            .require_absent(&filename)
+            .and_then(|_| entry_fd.rename_child_noreplace(&incoming_name, &filename));
+        if let Err(error) = activate_result {
             if let Some(backup) = &backup_file {
-                let _ = fs::rename(backup, &final_path);
+                let _ = entry_fd.rename_child(backup, &filename);
             }
             return Err(error);
         }
-        incoming_cleanup.disarm();
-        fsync_dir(&entry_dir);
-        fsync_dir(&library_root);
-        let old_file_to_remove = old_path.filter(|path| path != &final_path);
+        incoming_cleanup.name.clear();
+        entry_fd.sync()?;
+        open_tables_fd.sync()?;
+        library_fd.sync()?;
+        let old_file_to_remove = old_name.filter(|name| name != &filename);
 
         let write_result = (|| -> Result<(), FeedError> {
-            self.ensure_provenance_dir()?;
-            write_bytes_atomic(&provenance_path, &provenance_bytes)?;
-            write_bytes_atomic(&self.installed_file(), &installed_bytes)?;
-            write_bytes_atomic(&self.state_file(), &state_bytes)?;
+            data_fd.verify_child_identity("feed", &feed_fd)?;
+            feed_fd.verify_child_identity("provenance", &provenance_fd)?;
+            provenance_fd.write_file_atomic(&provenance_name, &provenance_bytes, 0o644)?;
+            feed_fd.write_file_atomic(INSTALLED_FILE, &installed_bytes, 0o644)?;
+            feed_fd.write_file_atomic(STATE_FILE, &state_bytes, 0o644)?;
             Ok(())
         })();
         if let Err(error) = write_result {
-            // Roll back metadata files and the activated file.
-            let _ = restore_optional_file(&self.state_file(), previous_state_bytes.as_deref());
-            let _ =
-                restore_optional_file(&self.installed_file(), previous_installed_bytes.as_deref());
-            let _ = restore_optional_file(&provenance_path, previous_provenance_bytes.as_deref());
-            let _ = fs::remove_file(&final_path);
+            // Roll back via pinned descriptors only (no path-based deletes).
+            let _ = restore_file_at(&feed_fd, STATE_FILE, previous_state_bytes.as_deref());
+            let _ = restore_file_at(
+                &feed_fd,
+                INSTALLED_FILE,
+                previous_installed_bytes.as_deref(),
+            );
+            let _ = restore_file_at(
+                &provenance_fd,
+                &provenance_name,
+                previous_provenance_bytes.as_deref(),
+            );
+            let _ = entry_fd.remove_file_if_exists(&filename);
             if let Some(backup) = &backup_file {
-                let _ = fs::rename(backup, &final_path);
+                let _ = entry_fd.rename_child(backup, &filename);
             }
             return Err(error);
         }
         if let Some(backup) = backup_file {
-            let _ = fs::remove_file(backup);
+            let _ = entry_fd.remove_file_if_exists(&backup);
         }
-        if let Some(old_path) = old_file_to_remove {
-            if let Err(source) = fs::remove_file(&old_path) {
-                if source.kind() != io::ErrorKind::NotFound {
-                    return Err(FeedError::io(&old_path, source));
-                }
-            }
+        if let Some(old_name) = old_file_to_remove {
+            entry_fd.remove_file_if_exists(&old_name)?;
         }
-        dir_cleanup.disarm();
+        if let Some(cleanup) = entry_dir_cleanup.as_mut() {
+            cleanup.disarm();
+        }
+        drop(incoming_cleanup);
         drop(staging);
         Ok(InstallOutcome {
             entry_id: entry_id.to_string(),
@@ -728,9 +750,9 @@ impl FeedStore {
             feed_version: feed.feed_version,
             manifest_sha256,
             version: entry.version.clone(),
-            filename,
-            path: final_path,
-            provenance_path,
+            filename: filename.clone(),
+            path: self.entry_dir(entry_id).join(&filename),
+            provenance_path: self.provenance_path(entry_id),
             installed_at,
             sha256: entry.sha256,
             size_bytes: entry.size_bytes,
@@ -742,161 +764,161 @@ impl FeedStore {
     /// Removes installed files and provenance, enabling downgrade/reinstall.
     pub fn uninstall(&self, entry_id: &str) -> Result<UninstallOutcome, FeedError> {
         validate_entry_id(entry_id)?;
-        if !self.feed_dir().exists() {
+        let Some((data_fd, feed_fd)) = self.open_existing_feed()? else {
             return Err(FeedError::EntryNotInstalled {
                 id: entry_id.to_string(),
             });
-        }
-        self.check_feed_dir_safe()?;
-        let _lock = FeedLock::acquire(&self.feed_dir())?;
-        let _ = self.cleanup_staging_locked()?;
-        let mut installed = self.read_installed()?;
+        };
+        let _lock = AdvisoryFileLock::acquire(&feed_fd, LOCK_FILE)?;
+        let _ = self.cleanup_staging_locked(&feed_fd)?;
+        let mut installed = self.read_installed_from(&feed_fd)?;
         let Some(record) = installed.entries.get(entry_id).cloned() else {
             return Err(FeedError::EntryNotInstalled {
                 id: entry_id.to_string(),
             });
         };
         validate_installed_entry(&record)?;
-        self.check_library_chain(false)?;
-        let entry_dir = self.entry_dir(entry_id);
-        let table_path = entry_dir.join(&record.filename);
-        let provenance_path = self.provenance_path(entry_id);
-        let (dir_exists, file_exists, prov_exists) =
-            self.validate_uninstall_paths(&entry_dir, &table_path, &provenance_path)?;
-
-        let library_root = self.library_root();
-        let mut quarantine_file: Option<PathBuf> = None;
-        let mut quarantine_prov: Option<PathBuf> = None;
-        if file_exists {
-            let path = unique_path(&entry_dir, &format!(".remove-{}", record.filename))?;
-            fs::rename(&table_path, &path).map_err(|source| FeedError::io(&table_path, source))?;
-            quarantine_file = Some(path);
-        }
-        if prov_exists {
-            let dir = self.provenance_dir();
-            let path = unique_path(&dir, &format!(".remove-{entry_id}"))?;
-            if let Err(error) = fs::rename(&provenance_path, &path) {
-                if let Some(q) = &quarantine_file {
-                    let _ = fs::rename(q, &table_path);
-                }
-                return Err(FeedError::io(&provenance_path, error));
-            }
-            quarantine_prov = Some(path);
-        }
-        installed.entries.remove(entry_id);
-        let bytes = json_bytes(&installed)?;
-        if let Err(error) = write_bytes_atomic(&self.installed_file(), &bytes) {
-            if let Some(q) = &quarantine_file {
-                let _ = fs::rename(q, &table_path);
-            }
-            if let Some(q) = &quarantine_prov {
-                let _ = fs::rename(q, &provenance_path);
-            }
-            return Err(error);
-        }
-        if let Some(q) = quarantine_file {
-            fs::remove_file(&q).map_err(|source| FeedError::io(&q, source))?;
-        }
-        if let Some(q) = quarantine_prov {
-            fs::remove_file(&q).map_err(|source| FeedError::io(&q, source))?;
-        }
-        // Remove the entry directory only if it is now empty; preserve
-        // VPinFE-owned `.info` and any other user/manager files.
-        if dir_exists {
-            if let Err(source) = fs::remove_dir(&entry_dir) {
-                if source.kind() != io::ErrorKind::NotFound && source.raw_os_error() != Some(39) {
-                    return Err(FeedError::io(&entry_dir, source));
-                }
-            }
-        }
-        fsync_dir(&library_root);
-        Ok(UninstallOutcome {
-            entry_id: entry_id.to_string(),
-            removed_path: entry_dir,
-            removed_provenance: prov_exists.then_some(provenance_path),
-        })
-    }
-
-    fn validate_uninstall_paths(
-        &self,
-        entry_dir: &Path,
-        table_path: &Path,
-        provenance_path: &Path,
-    ) -> Result<(bool, bool, bool), FeedError> {
-        let dir_exists = match fs::symlink_metadata(entry_dir) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(FeedError::SymlinkRejected {
-                        path: entry_dir.to_path_buf(),
-                    });
-                }
-                if !metadata.file_type().is_dir() {
-                    return Err(FeedError::UnsafePath {
-                        path: entry_dir.to_path_buf(),
-                        reason: "installed entry path is not a directory".to_string(),
-                    });
-                }
-                true
-            }
-            Err(source) if source.kind() == io::ErrorKind::NotFound => false,
-            Err(source) => return Err(FeedError::io(entry_dir, source)),
+        let library_fd = data_fd.open_child_dir("library")?;
+        let open_tables_fd = match &library_fd {
+            Some(lib) => lib.open_child_dir("open-tables")?,
+            None => None,
         };
-        let file_exists = if dir_exists {
-            match fs::symlink_metadata(table_path) {
-                Ok(metadata) => {
-                    if metadata.file_type().is_symlink() {
+        let entry_fd = match &open_tables_fd {
+            Some(open_tables) => open_tables.open_child_dir(entry_id)?,
+            None => None,
+        };
+        let file_exists = if let Some(fd) = &entry_fd {
+            match fd.stat_child(&record.filename)? {
+                Some(stat) => {
+                    let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+                    if file_type.is_symlink() {
                         return Err(FeedError::SymlinkRejected {
-                            path: table_path.to_path_buf(),
+                            path: fd.child_path(&record.filename),
                         });
                     }
-                    if !metadata.file_type().is_file() {
+                    if !file_type.is_file() {
                         return Err(FeedError::UnsafePath {
-                            path: table_path.to_path_buf(),
+                            path: fd.child_path(&record.filename),
                             reason: "installed table path is not a regular file".to_string(),
                         });
                     }
                     true
                 }
-                Err(source) if source.kind() == io::ErrorKind::NotFound => false,
-                Err(source) => return Err(FeedError::io(table_path, source)),
+                None => false,
             }
         } else {
             false
         };
-        let prov_exists = match fs::symlink_metadata(provenance_path) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(FeedError::SymlinkRejected {
-                        path: provenance_path.to_path_buf(),
-                    });
+        let provenance_fd = feed_fd.open_child_dir("provenance")?;
+        let provenance_name = format!("{entry_id}.json");
+        let prov_exists = if let Some(fd) = &provenance_fd {
+            match fd.stat_child(&provenance_name)? {
+                Some(stat) => {
+                    let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+                    if file_type.is_symlink() {
+                        return Err(FeedError::SymlinkRejected {
+                            path: fd.child_path(&provenance_name),
+                        });
+                    }
+                    if !file_type.is_file() {
+                        return Err(FeedError::UnsafePath {
+                            path: fd.child_path(&provenance_name),
+                            reason: "provenance path is not a regular file".to_string(),
+                        });
+                    }
+                    true
                 }
-                if !metadata.file_type().is_file() {
-                    return Err(FeedError::UnsafePath {
-                        path: provenance_path.to_path_buf(),
-                        reason: "provenance path is not a regular file".to_string(),
-                    });
-                }
-                true
+                None => false,
             }
-            Err(source) if source.kind() == io::ErrorKind::NotFound => false,
-            Err(source) => return Err(FeedError::io(provenance_path, source)),
+        } else {
+            false
         };
+
+        let mut quarantine_file: Option<String> = None;
+        let mut quarantine_prov: Option<String> = None;
+        if file_exists {
+            let fd = entry_fd
+                .as_ref()
+                .expect("entry fd present when file exists");
+            let name = unique_name(&format!(".remove-{}", record.filename));
+            fd.rename_child_noreplace(&record.filename, &name)?;
+            quarantine_file = Some(name);
+        }
         if prov_exists {
-            if let Some(parent) = provenance_path.parent() {
-                check_optional_dir_no_symlink(parent)?;
+            let fd = provenance_fd
+                .as_ref()
+                .expect("provenance fd present when provenance exists");
+            let name = unique_name(&format!(".remove-{entry_id}"));
+            if let Err(error) = fd.rename_child_noreplace(&provenance_name, &name) {
+                if let (Some(entry_fd), Some(q)) = (&entry_fd, &quarantine_file) {
+                    let _ = entry_fd.rename_child(q, &record.filename);
+                }
+                return Err(error);
+            }
+            quarantine_prov = Some(name);
+        }
+        installed.entries.remove(entry_id);
+        let bytes = json_bytes(&installed)?;
+        if let Err(error) = feed_fd.write_file_atomic(INSTALLED_FILE, &bytes, 0o644) {
+            if let (Some(entry_fd), Some(q)) = (&entry_fd, &quarantine_file) {
+                let _ = entry_fd.rename_child(q, &record.filename);
+            }
+            if let (Some(prov_fd), Some(q)) = (&provenance_fd, &quarantine_prov) {
+                let _ = prov_fd.rename_child(q, &provenance_name);
+            }
+            return Err(error);
+        }
+        if let (Some(fd), Some(q)) = (&entry_fd, &quarantine_file) {
+            fd.remove_file_if_exists(q)?;
+        }
+        if let (Some(fd), Some(q)) = (&provenance_fd, &quarantine_prov) {
+            fd.remove_file_if_exists(q)?;
+        }
+        // Remove the entry directory only if it is now empty and still the
+        // same pinned directory; preserve VPinFE `.info` and user files.
+        if let (Some(open_tables), Some(fd)) = (&open_tables_fd, &entry_fd) {
+            if open_tables.child_matches_identity(entry_id, fd)? {
+                open_tables.remove_empty_dir(entry_id)?;
             }
         }
-        Ok((dir_exists, file_exists, prov_exists))
+        if let Some(open_tables) = &open_tables_fd {
+            open_tables.sync()?;
+        }
+        feed_fd.sync()?;
+        Ok(UninstallOutcome {
+            entry_id: entry_id.to_string(),
+            removed_path: self.entry_dir(entry_id),
+            removed_provenance: prov_exists.then(|| self.provenance_path(entry_id)),
+        })
     }
 
-    fn read_state(&self) -> Result<FeedState, FeedError> {
-        self.check_feed_dir_safe()?;
-        let Some(bytes) = read_optional_file(&self.state_file())? else {
+    fn open_existing_feed(&self) -> Result<Option<(PinnedDir, PinnedDir)>, FeedError> {
+        let Some(data) = PinnedDir::open_root_optional(&self.data_dir)? else {
+            return Ok(None);
+        };
+        let Some(feed) = data.open_child_dir("feed")? else {
+            return Ok(None);
+        };
+        Ok(Some((data, feed)))
+    }
+
+    fn ensure_data_and_feed_dirs(&self) -> Result<(PinnedDir, PinnedDir), FeedError> {
+        ensure_base_dir(&self.data_dir)?;
+        let data = PinnedDir::open_root(&self.data_dir)?;
+        let feed = data.ensure_child_dir("feed", 0o700)?;
+        Ok((data, feed))
+    }
+
+    fn read_state_from(&self, feed: &PinnedDir) -> Result<FeedState, FeedError> {
+        let Some(bytes) = feed.read_file(STATE_FILE)? else {
             return Ok(FeedState::default());
         };
         let state: FeedState =
             serde_json::from_slice(&bytes).map_err(|error| FeedError::InvalidState {
-                message: format!("state file is invalid: {error}"),
+                message: format!(
+                    "state file {} is invalid: {error}",
+                    self.state_file().display()
+                ),
             })?;
         if state.schema != FEED_STATE_SCHEMA {
             return Err(FeedError::InvalidState {
@@ -919,14 +941,16 @@ impl FeedStore {
         Ok(state)
     }
 
-    fn read_installed(&self) -> Result<InstalledState, FeedError> {
-        self.check_feed_dir_safe()?;
-        let Some(bytes) = read_optional_file(&self.installed_file())? else {
+    fn read_installed_from(&self, feed: &PinnedDir) -> Result<InstalledState, FeedError> {
+        let Some(bytes) = feed.read_file(INSTALLED_FILE)? else {
             return Ok(InstalledState::default());
         };
         let installed: InstalledState =
             serde_json::from_slice(&bytes).map_err(|error| FeedError::InvalidState {
-                message: format!("installed file is invalid: {error}"),
+                message: format!(
+                    "installed file {} is invalid: {error}",
+                    self.installed_file().display()
+                ),
             })?;
         if installed.schema != FEED_STATE_SCHEMA {
             return Err(FeedError::InvalidState {
@@ -947,164 +971,16 @@ impl FeedStore {
         Ok(installed)
     }
 
-    fn write_state(&self, state: &FeedState) -> Result<(), FeedError> {
+    fn write_state_to(&self, feed: &PinnedDir, state: &FeedState) -> Result<(), FeedError> {
         let bytes = json_bytes(state)?;
-        write_bytes_atomic(&self.state_file(), &bytes)
+        feed.write_file_atomic(STATE_FILE, &bytes, 0o644)
     }
 
-    fn check_feed_dir_safe(&self) -> Result<(), FeedError> {
-        check_optional_dir_no_symlink(&self.feed_dir())
-    }
-
-    fn ensure_data_and_feed_dirs(&self) -> Result<(), FeedError> {
-        ensure_base_dir(&self.data_dir)?;
-        let feed_dir = self.feed_dir();
-        match fs::symlink_metadata(&feed_dir) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(FeedError::SymlinkRejected { path: feed_dir });
-                }
-                if !metadata.file_type().is_dir() {
-                    return Err(FeedError::UnsafePath {
-                        path: feed_dir,
-                        reason: "feed path is not a directory".to_string(),
-                    });
-                }
-            }
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                create_dir_mode(&feed_dir, 0o700)?;
-                let _ = set_dir_mode(&feed_dir, 0o700);
-            }
-            Err(source) => return Err(FeedError::io(&feed_dir, source)),
-        }
-        Ok(())
-    }
-
-    fn check_library_chain(&self, create: bool) -> Result<(), FeedError> {
-        ensure_base_dir(&self.data_dir)?;
-        let library = self.data_dir.join("library");
-        let open_tables = library.join("open-tables");
-        for (path, mode) in [(&library, 0o755), (&open_tables, 0o755)] {
-            match fs::symlink_metadata(path) {
-                Ok(metadata) => {
-                    if metadata.file_type().is_symlink() {
-                        return Err(FeedError::SymlinkRejected { path: path.clone() });
-                    }
-                    if !metadata.file_type().is_dir() {
-                        return Err(FeedError::UnsafePath {
-                            path: path.clone(),
-                            reason: "library path component is not a directory".to_string(),
-                        });
-                    }
-                }
-                Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                    if create {
-                        create_dir_mode(path, mode)?;
-                    }
-                }
-                Err(source) => return Err(FeedError::io(path, source)),
-            }
-        }
-        Ok(())
-    }
-
-    fn ensure_staging_dir(&self) -> Result<(), FeedError> {
-        let staging = self.staging_dir();
-        match fs::symlink_metadata(&staging) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(FeedError::SymlinkRejected { path: staging });
-                }
-                if !metadata.file_type().is_dir() {
-                    return Err(FeedError::UnsafePath {
-                        path: staging,
-                        reason: "staging path is not a directory".to_string(),
-                    });
-                }
-            }
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                create_dir_mode(&staging, 0o700)?;
-            }
-            Err(source) => return Err(FeedError::io(&staging, source)),
-        }
-        let _ = set_dir_mode(&staging, 0o700);
-        Ok(())
-    }
-
-    fn ensure_provenance_dir(&self) -> Result<(), FeedError> {
-        let provenance = self.provenance_dir();
-        match fs::symlink_metadata(&provenance) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(FeedError::SymlinkRejected { path: provenance });
-                }
-                if !metadata.file_type().is_dir() {
-                    return Err(FeedError::UnsafePath {
-                        path: provenance,
-                        reason: "provenance path is not a directory".to_string(),
-                    });
-                }
-            }
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                create_dir_mode(&provenance, 0o700)?;
-            }
-            Err(source) => return Err(FeedError::io(&provenance, source)),
-        }
-        Ok(())
-    }
-
-    fn create_staging_dir(&self) -> Result<StagingGuard, FeedError> {
-        let staging = self.staging_dir();
-        self.ensure_staging_dir()?;
-        for _ in 0..64 {
-            let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0);
-            let path = staging.join(format!(".install-{}-{counter}-{nanos}", std::process::id()));
-            match create_dir_new_mode(&path, 0o700) {
-                Ok(()) => return Ok(StagingGuard { path: Some(path) }),
-                Err(source) if source.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(source) => return Err(FeedError::io(&path, source)),
-            }
-        }
-        Err(FeedError::InvalidState {
-            message: "could not allocate a unique staging directory".to_string(),
-        })
-    }
-
-    fn cleanup_staging_locked(&self) -> Result<usize, FeedError> {
-        let staging = self.staging_dir();
-        match fs::symlink_metadata(&staging) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(FeedError::SymlinkRejected { path: staging });
-                }
-                if !metadata.file_type().is_dir() {
-                    return Err(FeedError::UnsafePath {
-                        path: staging,
-                        reason: "staging path is not a directory".to_string(),
-                    });
-                }
-            }
-            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(source) => return Err(FeedError::io(&staging, source)),
-        }
-        let mut removed = 0usize;
-        for entry in fs::read_dir(&staging).map_err(|source| FeedError::io(&staging, source))? {
-            let entry = entry.map_err(|source| FeedError::io(&staging, source))?;
-            let path = entry.path();
-            let metadata =
-                fs::symlink_metadata(&path).map_err(|source| FeedError::io(&path, source))?;
-            if metadata.file_type().is_dir() {
-                fs::remove_dir_all(&path).map_err(|source| FeedError::io(&path, source))?;
-            } else {
-                fs::remove_file(&path).map_err(|source| FeedError::io(&path, source))?;
-            }
-            removed += 1;
-        }
-        Ok(removed)
+    fn cleanup_staging_locked(&self, feed: &PinnedDir) -> Result<usize, FeedError> {
+        let Some(staging) = feed.open_child_dir("staging")? else {
+            return Ok(0);
+        };
+        dirfs::clear_dir_contents(&staging)
     }
 }
 
@@ -1144,84 +1020,118 @@ fn validate_installed_entry(entry: &InstalledEntry) -> Result<(), FeedError> {
 }
 
 struct StagingGuard {
-    path: Option<PathBuf>,
+    parent: PinnedDir,
+    subdir_name: String,
+    subdir: PinnedDir,
+    file_name: String,
 }
 
 impl StagingGuard {
-    fn path(&self) -> &Path {
-        self.path.as_deref().expect("staging guard is armed")
+    fn create(feed_fd: &PinnedDir, file_name: &str) -> Result<Self, FeedError> {
+        let staging_root = feed_fd.ensure_child_dir("staging", 0o700)?;
+        for _ in 0..64 {
+            let name = unique_name(".install");
+            match staging_root.create_child_dir_new(&name, 0o700) {
+                Ok(subdir) => {
+                    return Ok(Self {
+                        parent: staging_root,
+                        subdir_name: name,
+                        subdir,
+                        file_name: file_name.to_string(),
+                    });
+                }
+                Err(FeedError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(FeedError::InvalidState {
+            message: "could not allocate a unique staging directory".to_string(),
+        })
+    }
+
+    fn download_path(&self) -> PathBuf {
+        PathBuf::from(format!(
+            "/proc/self/fd/{}/{}",
+            self.subdir.fd.as_raw_fd(),
+            self.file_name
+        ))
+    }
+
+    fn move_file_to(
+        &self,
+        dest: &PinnedDir,
+        dest_name: &str,
+        expected_size: u64,
+        expected_sha256: &str,
+    ) -> Result<(), FeedError> {
+        dirfs::move_verified_between(
+            &self.subdir,
+            &self.file_name,
+            dest,
+            dest_name,
+            expected_size,
+            expected_sha256,
+        )
     }
 }
 
 impl Drop for StagingGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_dir_all(path);
-        }
+        let _ = self.subdir.remove_file_if_exists(&self.file_name);
+        let _ = self.parent.remove_empty_dir(&self.subdir_name);
     }
 }
 
-struct FeedLock {
-    path: PathBuf,
+struct EmptyEntryDirCleanup {
+    parent: PinnedDir,
+    name: String,
+    child: PinnedDir,
+    armed: bool,
 }
 
-impl FeedLock {
-    fn acquire(feed_dir: &Path) -> Result<Self, FeedError> {
-        check_optional_dir_no_symlink(feed_dir)?;
-        let path = feed_dir.join(LOCK_FILE);
-        for _ in 0..2 {
-            match open_new_lock_file(&path) {
-                Ok(mut file) => {
-                    let contents = format!("{}\n{}\n", std::process::id(), now_rfc3339());
-                    let _ = file.write_all(contents.as_bytes());
-                    let _ = file.sync_all();
-                    return Ok(Self { path });
-                }
-                Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-                    let stale = fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|contents| {
-                            contents
-                                .lines()
-                                .next()
-                                .and_then(|line| line.trim().parse::<u32>().ok())
-                        })
-                        .is_some_and(|pid| pid != std::process::id() && !process_exists(pid));
-                    if stale {
-                        match fs::remove_file(&path) {
-                            Ok(()) => continue,
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                            Err(error) => return Err(FeedError::io(&path, error)),
-                        }
-                    }
-                    return Err(FeedError::FeedBusy { path });
-                }
-                Err(source) => return Err(FeedError::io(&path, source)),
-            }
-        }
-        Err(FeedError::FeedBusy { path })
+impl EmptyEntryDirCleanup {
+    fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
-impl Drop for FeedLock {
+impl Drop for EmptyEntryDirCleanup {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if !self.armed {
+            return;
+        }
+        let matches = self
+            .parent
+            .child_matches_identity(&self.name, &self.child)
+            .unwrap_or(false);
+        if matches {
+            let _ = self.parent.remove_empty_dir(&self.name);
+        }
     }
 }
 
-fn process_exists(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+struct DirFileCleanup {
+    dir: PinnedDir,
+    name: String,
 }
 
-fn open_new_lock_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+impl Drop for DirFileCleanup {
+    fn drop(&mut self) {
+        if !self.name.is_empty() {
+            let _ = self.dir.remove_file_if_exists(&self.name);
+        }
     }
-    options.open(path)
+}
+
+fn restore_file_at(dir: &PinnedDir, name: &str, previous: Option<&[u8]>) -> Result<(), FeedError> {
+    match previous {
+        Some(bytes) => dir.write_file_atomic(name, bytes, 0o644),
+        None => dir.remove_file_if_exists(name),
+    }
 }
 
 fn ensure_base_dir(path: &Path) -> Result<(), FeedError> {
@@ -1256,248 +1166,13 @@ fn ensure_base_dir(path: &Path) -> Result<(), FeedError> {
     }
 }
 
-fn check_optional_dir_no_symlink(path: &Path) -> Result<(), FeedError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(FeedError::SymlinkRejected {
-                    path: path.to_path_buf(),
-                });
-            }
-            if !metadata.file_type().is_dir() {
-                return Err(FeedError::UnsafePath {
-                    path: path.to_path_buf(),
-                    reason: "expected a directory".to_string(),
-                });
-            }
-            Ok(())
-        }
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(FeedError::io(path, source)),
-    }
-}
-
-fn create_dir_mode(path: &Path, mode: u32) -> Result<(), FeedError> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(mode);
-    }
-    let _ = mode;
-    builder
-        .create(path)
-        .map_err(|source| FeedError::io(path, source))
-}
-
-fn create_dir_new_mode(path: &Path, mode: u32) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(mode);
-    }
-    let _ = mode;
-    builder.create(path)
-}
-
-fn unique_path(parent: &Path, prefix: &str) -> Result<PathBuf, FeedError> {
+fn unique_name(prefix: &str) -> String {
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    Ok(parent.join(format!("{prefix}-{}-{counter}-{nanos}", std::process::id())))
-}
-
-fn set_file_mode(path: &Path, mode: u32) -> Result<(), FeedError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-            .map_err(|source| FeedError::io(path, source))?;
-    }
-    let _ = (path, mode);
-    Ok(())
-}
-
-fn set_dir_mode(path: &Path, mode: u32) -> Result<(), FeedError> {
-    set_file_mode(path, mode)
-}
-
-fn ensure_absent(path: &Path) -> Result<(), FeedError> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Err(FeedError::DestinationExists {
-            path: path.to_path_buf(),
-        }),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(FeedError::io(path, source)),
-    }
-}
-
-fn move_verified_file(
-    source: &Path,
-    destination: &Path,
-    expected_size: u64,
-    expected_sha256: &str,
-) -> Result<(), FeedError> {
-    let mut cleanup = FileCleanup::new();
-    match fs::rename(source, destination) {
-        Ok(()) => {
-            cleanup.arm(destination.to_path_buf());
-        }
-        Err(error) if error.raw_os_error() == Some(18) => {
-            // EXDEV: fall back to copy + fsync + verify.
-            let mut input = File::open(source).map_err(|error| FeedError::io(source, error))?;
-            let mut output = {
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                match options.open(destination) {
-                    Ok(file) => file,
-                    Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-                        return Err(FeedError::DestinationExists {
-                            path: destination.to_path_buf(),
-                        })
-                    }
-                    Err(source) => return Err(FeedError::io(destination, source)),
-                }
-            };
-            cleanup.arm(destination.to_path_buf());
-            io::copy(&mut input, &mut output)
-                .map_err(|source| FeedError::io(destination, source))?;
-            output
-                .flush()
-                .map_err(|source| FeedError::io(destination, source))?;
-            output
-                .sync_all()
-                .map_err(|source| FeedError::io(destination, source))?;
-            drop(output);
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(FeedError::DestinationExists {
-                path: destination.to_path_buf(),
-            })
-        }
-        Err(error) => return Err(FeedError::io(destination, error)),
-    }
-    let (size, sha) = verify_regular_file(destination)?;
-    if size != expected_size {
-        return Err(FeedError::SizeMismatch {
-            expected: expected_size,
-            actual: size,
-        });
-    }
-    if sha != expected_sha256 {
-        return Err(FeedError::ChecksumMismatch {
-            expected: expected_sha256.to_string(),
-            actual: sha,
-        });
-    }
-    cleanup.disarm();
-    let _ = fs::remove_file(source);
-    Ok(())
-}
-
-struct EmptyDirCleanup {
-    path: Option<PathBuf>,
-}
-
-impl EmptyDirCleanup {
-    fn new() -> Self {
-        Self { path: None }
-    }
-
-    fn arm(&mut self, path: PathBuf) {
-        self.path = Some(path);
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for EmptyDirCleanup {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_dir(path);
-        }
-    }
-}
-
-struct FileCleanup {
-    path: Option<PathBuf>,
-}
-
-impl FileCleanup {
-    fn new() -> Self {
-        Self { path: None }
-    }
-
-    fn arm(&mut self, path: PathBuf) {
-        self.path = Some(path);
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for FileCleanup {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-fn fsync_dir(path: &Path) {
-    if let Ok(directory) = File::open(path) {
-        let _ = directory.sync_all();
-    }
-}
-
-fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>, FeedError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(FeedError::SymlinkRejected {
-                    path: path.to_path_buf(),
-                });
-            }
-            if !metadata.file_type().is_file() {
-                return Err(FeedError::UnsafePath {
-                    path: path.to_path_buf(),
-                    reason: "expected a regular file".to_string(),
-                });
-            }
-            fs::read(path)
-                .map(Some)
-                .map_err(|source| FeedError::io(path, source))
-        }
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(FeedError::io(path, source)),
-    }
-}
-
-fn restore_optional_file(path: &Path, previous: Option<&[u8]>) -> Result<(), FeedError> {
-    match previous {
-        Some(bytes) => write_bytes_atomic(path, bytes),
-        None => match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(FeedError::io(path, source)),
-        },
-    }
-}
-
-fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), FeedError> {
-    plin_core::atomic_write(path, bytes)?;
-    Ok(())
+    format!("{prefix}-{}-{counter}-{nanos}", std::process::id())
 }
 
 fn json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, FeedError> {
@@ -1510,4 +1185,71 @@ fn json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, FeedError> {
 
 fn now_rfc3339() -> String {
     plin_core::format_rfc3339_utc(plin_core::now_unix_seconds())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dirfs::AdvisoryFileLock;
+
+    fn lock_dir(dir: &Path) -> PinnedDir {
+        let feed = dir.join("feed");
+        fs::create_dir_all(&feed).unwrap();
+        PinnedDir::open_root(&feed).unwrap()
+    }
+
+    #[test]
+    fn lock_is_released_when_guard_drops_without_cleanup_and_contends() {
+        let temp = tempfile::tempdir().unwrap();
+        let feed = lock_dir(temp.path());
+        let first = AdvisoryFileLock::acquire(&feed, LOCK_FILE).unwrap();
+        let error = AdvisoryFileLock::acquire(&feed, LOCK_FILE).err().unwrap();
+        assert!(matches!(error, FeedError::FeedBusy { .. }));
+        // Dropping the guard closes the descriptor; the OS releases flock and
+        // the persistent lock file is not unlinked or cleaned up manually.
+        drop(first);
+        let lock_path = feed.child_path(LOCK_FILE);
+        assert!(lock_path.is_file(), "lock file must persist");
+        let second = AdvisoryFileLock::acquire(&feed, LOCK_FILE).unwrap();
+        drop(second);
+        assert!(lock_path.is_file());
+    }
+
+    #[test]
+    fn lock_ignores_stale_contents_and_has_no_pid_logic() {
+        let temp = tempfile::tempdir().unwrap();
+        let feed = lock_dir(temp.path());
+        let lock_path = feed.child_path(LOCK_FILE);
+        // Empty, malformed, and stale PID contents have no effect on flock.
+        for contents in ["", "not-a-pid\n", "4294967295\n1970-01-01T00:00:00Z\n"] {
+            fs::write(&lock_path, contents).unwrap();
+            let guard = AdvisoryFileLock::acquire(&feed, LOCK_FILE).unwrap();
+            drop(guard);
+            assert_eq!(fs::read_to_string(&lock_path).unwrap(), contents);
+        }
+        // Crash-style release: hold the OS lock via an independent open file
+        // description, then close it without unlinking/explicit unlock; the
+        // next acquire succeeds against the same persistent file.
+        {
+            use rustix::fs::{flock, FlockOperation, Mode, OFlags};
+            use std::fs::File;
+            let fd = rustix::fs::openat(
+                &feed.fd,
+                LOCK_FILE,
+                OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_bits_truncate(0o600),
+            )
+            .unwrap();
+            let file = File::from(fd);
+            flock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
+            assert!(matches!(
+                AdvisoryFileLock::acquire(&feed, LOCK_FILE),
+                Err(FeedError::FeedBusy { .. })
+            ));
+            drop(file);
+        }
+        let guard = AdvisoryFileLock::acquire(&feed, LOCK_FILE).unwrap();
+        drop(guard);
+        assert!(lock_path.is_file());
+    }
 }

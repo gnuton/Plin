@@ -8,6 +8,7 @@
 //! The feed is off by default and never installs on startup. Plin never writes
 //! `.info`; VPinFE imports activated tables and owns `.info` writes.
 
+mod dirfs;
 pub mod download;
 pub mod encoding;
 pub mod error;

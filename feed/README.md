@@ -108,13 +108,27 @@ in sync.
   bytes are hard-capped. The payload is written to a unique 0700 directory under
   `<data_dir>/feed/staging/`, hashed while streaming, and re-verified on disk
   before activation.
-- **Activation:** the verified `.vpx` file is atomically renamed into
-  `<data_dir>/library/open-tables/<entry-id>/<safe-filename>.vpx`. Existing
-  destinations are rejected for fresh installs; updates require a strictly
-  greater entry version and are rolled back on failure. Provenance is written
-  atomically to `<data_dir>/feed/provenance/<entry-id>.json`, and
-  `installed.json`/`state.json` are updated atomically under a lock file.
-  Failed installs clean staging and leave active installs untouched.
+- **Activation:** Plin pins the data, feed, library, `open-tables`, entry, and
+  provenance directories with `O_DIRECTORY | O_NOFOLLOW` descriptors and uses
+  `*at` syscalls (`openat`, `mkdirat`, `renameat`, `renameat2(NOREPLACE)`,
+  `unlinkat`, `statat`) for all activation, provenance, state, and rollback
+  operations. Directory identities are revalidated after download and before
+  metadata writes, so a parent/entry/provenance symlink swap is rejected
+  without writing or deleting through the swapped path. The verified `.vpx`
+  file is atomically renamed into
+  `<data_dir>/library/open-tables/<entry-id>/<safe-filename>.vpx`; existing
+  destinations are rejected for fresh installs, while updates require a
+  strictly greater entry version and are rolled back via the pinned descriptors
+  on failure. Provenance is written atomically through the pinned provenance
+  directory descriptor to `<data_dir>/feed/provenance/<entry-id>.json`, and
+  `installed.json`/`state.json` are updated atomically through the pinned feed
+  directory descriptor. Failed installs clean staging and leave active installs
+  and `.info` untouched.
+- **Feed lock:** state mutations, installs, updates, and uninstalls acquire a
+  non-blocking exclusive advisory `flock` on the persistent
+  `<data_dir>/feed/.feed.lock` file for the full operation. The OS releases the
+  lock automatically on descriptor close or crash; there is no PID-based stale
+  takeover or unlink-on-drop race.
 
 The test-only loopback HTTP allowance is a library API
 (`NetworkPolicy::test_fixture_loopback`) used only by fixture tests. It is not
