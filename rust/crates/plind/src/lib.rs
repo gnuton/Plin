@@ -22,6 +22,7 @@ pub mod server;
 pub mod steam;
 pub mod supervisor;
 pub mod util;
+pub mod web;
 
 pub use backup::{create_backup, restore_backup, BackupReport, RestoreConflictMode, RestoreReport};
 pub use diagnostics::{
@@ -47,3 +48,4 @@ pub use supervisor::{
     LaunchProgress, LaunchReport, LaunchRequest, LaunchState, LaunchSummary, StateTransition,
     Supervisor, DEFAULT_GRACE_PERIOD, LAUNCH_SCHEMA, MAX_HISTORY,
 };
+pub use web::{StaticWeb, INDEX_CSP, SESSION_PLACEHOLDER};

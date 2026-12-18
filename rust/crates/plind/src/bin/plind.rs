@@ -34,7 +34,7 @@ struct Args {
     /// Directory of trusted Open Tables public keys (tests/dev override; default embedded production public key).
     #[arg(long)]
     keys_dir: Option<PathBuf>,
-    /// Reserved for Step 6 static UI asset serving (not served yet).
+    /// Serve the built setup/control UI from this directory (for example web/dist).
     #[arg(long)]
     web_dir: Option<PathBuf>,
     /// Cancel grace period before SIGKILL for supervised launches (default 5000 ms).
@@ -78,6 +78,17 @@ fn main() -> ExitCode {
             eprintln!("error: {error}");
             if error.kind() == "conflict" {
                 eprintln!("hint: another plind instance already owns this runtime/data directory");
+            } else if matches!(
+                error.kind(),
+                "web_dir_missing"
+                    | "invalid_web_dir"
+                    | "web_index_missing"
+                    | "invalid_web_index"
+                    | "web_index_placeholder_missing"
+            ) {
+                eprintln!(
+                    "hint: build the control UI with `pnpm --dir web build` and pass `--web-dir web/dist`"
+                );
             } else if error.kind() == "forbidden" {
                 eprintln!("hint: plind only binds loopback addresses and refuses symlinked paths");
             }

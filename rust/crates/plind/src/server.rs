@@ -19,8 +19,9 @@ use plin_config::Config;
 use plin_core::{version, XdgPaths};
 use plin_display::SessionKind;
 use plin_open_tables::{
-    load_verified_manifest, DownloadContext, FeedError, FeedStore, HostResolver, HttpsTransport,
-    Limits, NetworkPolicy, SystemResolver, Transport, TrustStore,
+    load_verified_manifest, DownloadContext, FeedEntry, FeedError, FeedStore, HostResolver,
+    HttpsTransport, InstalledEntry, Limits, NetworkPolicy, ProvenanceRecord, SystemResolver,
+    Transport, TrustStore,
 };
 use plin_runtime::RuntimeStore;
 use serde::de::DeserializeOwned;
@@ -31,8 +32,9 @@ use crate::diagnostics::{diagnostics_summary, export_diagnostics, DiagnosticsCon
 use crate::error::DaemonError;
 use crate::events::{EventBus, EventEnvelope};
 use crate::http::{
-    read_body, read_head, write_response, write_sse_comment, write_sse_event, write_sse_headers,
-    HeadError, HttpResponse, Request, RequestHead, MAX_DIAGNOSTICS_BODY_BYTES, MAX_JSON_BODY_BYTES,
+    read_body, read_head, write_response, write_response_with_body, write_sse_comment,
+    write_sse_event, write_sse_headers, HeadError, HttpResponse, Request, RequestHead,
+    MAX_DIAGNOSTICS_BODY_BYTES, MAX_JSON_BODY_BYTES,
 };
 use crate::log::{LogWriter, DEFAULT_LOG_BACKUPS, DEFAULT_LOG_MAX_BYTES};
 use crate::redact::RedactionContext;
@@ -42,9 +44,10 @@ use crate::supervisor::{
 };
 use crate::util::{
     absolutize_clean, encode_hex, ensure_parent_not_symlink, ensure_private_dir,
-    ensure_regular_file_or_absent, now_rfc3339, validate_dir_mode, validate_identifier_text,
-    validate_loopback_bind, write_file_atomic,
+    ensure_regular_file_or_absent, now_rfc3339, read_file_strict, validate_dir_mode,
+    validate_identifier_text, validate_loopback_bind, write_file_atomic,
 };
+use crate::web::StaticWeb;
 
 /// Options for starting `plind`.
 ///
@@ -67,7 +70,7 @@ pub struct DaemonOptions {
     pub listen_port: u16,
     /// Optional directory of trusted Open Tables public key JSON files.
     pub keys_dir: Option<PathBuf>,
-    /// Reserved for Step 6 static asset serving; not served yet.
+    /// Optional built control UI directory (`web/dist`) served at same origin.
     pub web_dir: Option<PathBuf>,
     /// Optional session override (defaults to environment auto-detection).
     pub session: Option<SessionKind>,
@@ -177,7 +180,7 @@ struct ServerContext {
     keys_source: &'static str,
     feed_transport: Arc<dyn Transport + Send + Sync>,
     feed_resolver: Arc<dyn HostResolver + Send + Sync>,
-    web_dir: Option<PathBuf>,
+    web: Option<StaticWeb>,
     session: Option<SessionKind>,
     redaction: RedactionContext,
     shutdown: Arc<AtomicBool>,
@@ -238,6 +241,10 @@ impl Daemon {
     /// starts accept threads.
     pub fn start(options: DaemonOptions) -> Result<Self, DaemonError> {
         let ip = validate_loopback_bind(&options.listen_addr)?;
+        let loaded_web = match &options.web_dir {
+            Some(dir) => Some(StaticWeb::load(dir)?),
+            None => None,
+        };
         let xdg = XdgPaths::from_env()?;
         let config_path = absolutize_clean(
             &options
@@ -273,6 +280,7 @@ impl Daemon {
         let locks = acquire_locks(&runtime_dir, &data_dir)?;
 
         let token = generate_token()?;
+        let web = loaded_web.map(|web| web.inject_token(&token));
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let redaction = RedactionContext::for_paths(
             home.as_deref(),
@@ -404,11 +412,15 @@ impl Daemon {
             keys_source,
             feed_transport,
             feed_resolver,
-            web_dir: options.web_dir.clone(),
+            web,
             session: options.session,
             redaction: redaction.clone(),
             shutdown: shutdown.clone(),
         });
+        let web_root_for_log = ctx
+            .web
+            .as_ref()
+            .map(|web| web.root().to_string_lossy().to_string());
         if let Err(error) = log.log(
             "info",
             "daemon.started",
@@ -419,7 +431,7 @@ impl Daemon {
                 "unix_socket": socket_path.to_string_lossy(),
                 "config_path": config_path.to_string_lossy(),
                 "data_dir": data_dir.to_string_lossy(),
-                "web_dir": options.web_dir.as_ref().map(|path| path.to_string_lossy().to_string()),
+                "web_dir": web_root_for_log.as_deref(),
             }),
         ) {
             let _ = fs::remove_file(&state_path);
@@ -649,7 +661,7 @@ fn serve_connection<S: Read + Write>(stream: &mut S, ctx: Arc<ServerContext>) {
     match dispatch(&ctx, &request) {
         RouteOutcome::Response(response) => {
             let status = response.status;
-            let _ = write_response(stream, &response);
+            let _ = write_response_with_body(stream, &response, method != "HEAD");
             let _ = ctx.log.log(
                 if status >= 500 {
                     "error"
@@ -967,22 +979,35 @@ fn dispatch(ctx: &Arc<ServerContext>, request: &Request) -> RouteOutcome {
                         &policy,
                         &limits,
                     ) {
-                        Ok(verified) => HttpResponse::value(
-                            200,
-                            json!({
-                                "valid": true,
-                                "manifest_path": body.manifest_path,
-                                "feed_id": verified.feed.feed_id,
-                                "feed_version": verified.feed.feed_version,
-                                "generated_at": verified.feed.generated_at,
-                                "entries": verified.feed.entries.len(),
-                                "manifest_sha256": verified.manifest_sha256,
-                                "signatures": verified.feed.signatures.iter().map(|signature| json!({
-                                    "key_id": signature.key_id,
-                                    "algorithm": signature.algorithm,
-                                })).collect::<Vec<_>>(),
-                            }),
-                        ),
+                        Ok(verified) => {
+                            let installed = FeedStore::new(&ctx.data_dir)
+                                .installed()
+                                .unwrap_or_default()
+                                .entries;
+                            let entry_summaries: Vec<Value> = verified
+                                .feed
+                                .entries
+                                .iter()
+                                .map(|entry| feed_entry_summary(entry, installed.get(&entry.id)))
+                                .collect();
+                            HttpResponse::value(
+                                200,
+                                json!({
+                                    "valid": true,
+                                    "manifest_path": body.manifest_path,
+                                    "feed_id": verified.feed.feed_id,
+                                    "feed_version": verified.feed.feed_version,
+                                    "generated_at": verified.feed.generated_at,
+                                    "entries": verified.feed.entries.len(),
+                                    "entry_summaries": entry_summaries,
+                                    "manifest_sha256": verified.manifest_sha256,
+                                    "signatures": verified.feed.signatures.iter().map(|signature| json!({
+                                        "key_id": signature.key_id,
+                                        "algorithm": signature.algorithm,
+                                    })).collect::<Vec<_>>(),
+                                }),
+                            )
+                        }
                         Err(error) => feed_error_response(ctx, error),
                     }
                 }
@@ -1130,6 +1155,11 @@ fn dispatch(ctx: &Arc<ServerContext>, request: &Request) -> RouteOutcome {
             }
         }
         _ => {
+            if !path.starts_with("/api/") {
+                if let Some(web) = &ctx.web {
+                    return RouteOutcome::Response(web.handle(method, path));
+                }
+            }
             if is_known_path_other_method(path) {
                 method_not_allowed("GET/POST")
             } else {
@@ -1278,9 +1308,67 @@ fn feed_error_response(ctx: &ServerContext, error: FeedError) -> HttpResponse {
     HttpResponse::error(status, code, ctx.redact(&error.to_string()))
 }
 
+fn feed_entry_summary(entry: &FeedEntry, installed: Option<&InstalledEntry>) -> Value {
+    let mut value = serde_json::to_value(entry).unwrap_or(Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("installed".to_string(), json!(installed.is_some()));
+        object.insert(
+            "installed_version".to_string(),
+            json!(installed.map(|item| item.version.clone())),
+        );
+    }
+    value
+}
+
+fn installed_entry_value(store: &FeedStore, entry: &InstalledEntry) -> Value {
+    let provenance_path = store.provenance_path(&entry.entry_id);
+    let mut value = serde_json::to_value(entry).unwrap_or(Value::Null);
+    let Some(object) = value.as_object_mut() else {
+        return value;
+    };
+    object.insert(
+        "provenance_path".to_string(),
+        json!(provenance_path.to_string_lossy().to_string()),
+    );
+    let Ok(bytes) = read_file_strict(&provenance_path) else {
+        return value;
+    };
+    let Ok(provenance) = serde_json::from_slice::<ProvenanceRecord>(&bytes) else {
+        return value;
+    };
+    let Ok(provenance_value) = serde_json::to_value(&provenance) else {
+        return value;
+    };
+    if let Some(provenance_object) = provenance_value.as_object() {
+        for key in [
+            "authors",
+            "license_url",
+            "evidence_url",
+            "source_url",
+            "download_url",
+            "rom_free",
+            "automation_allowed",
+            "redistribution_allowed",
+            "third_party_assets_cleared",
+            "compatibility",
+            "files",
+        ] {
+            if let Some(field) = provenance_object.get(key) {
+                object.insert(key.to_string(), field.clone());
+            }
+        }
+    }
+    value
+}
+
 fn feed_status_value(ctx: &ServerContext) -> Result<Value, FeedError> {
     let store = FeedStore::new(&ctx.data_dir);
     let status = store.status()?;
+    let installed: Vec<Value> = status
+        .installed
+        .iter()
+        .map(|entry| installed_entry_value(&store, entry))
+        .collect();
     Ok(json!({
         "schema": 1,
         "data_dir": ctx.data_dir,
@@ -1289,7 +1377,7 @@ fn feed_status_value(ctx: &ServerContext) -> Result<Value, FeedError> {
         "policy_accepted": status.policy_accepted,
         "accepted_policy_at": status.accepted_policy_at,
         "accepted_feed_versions": status.last_feeds,
-        "installed": status.installed,
+        "installed": installed,
         "installed_count": status.installed.len(),
         "trusted_keys": ctx.feed_trust.keys_info(),
         "keys_source": ctx.keys_source,
@@ -1458,7 +1546,9 @@ fn status_value(ctx: &ServerContext) -> Value {
             "last_report": last_report,
             "history_count": ctx.supervisor.history_count(),
         },
-        "web_dir_reserved": ctx.web_dir.is_some(),
+        "web_ui": {
+            "enabled": ctx.web.is_some(),
+        },
     })
 }
 
@@ -1540,12 +1630,6 @@ pub fn run_supervisor_blocking(
 ) -> Result<crate::supervisor::LaunchReport, DaemonError> {
     validate_launch_request(request)?;
     crate::supervisor::run_launch_blocking(context, request, cancel)
-}
-
-// Keep imports used by Step 6 reserved routes from producing warnings today.
-#[allow(dead_code)]
-fn _step6_static_asset_hook(ctx: &ServerContext) -> Option<&Path> {
-    ctx.web_dir.as_deref()
 }
 
 #[cfg(test)]

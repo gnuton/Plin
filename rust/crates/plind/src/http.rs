@@ -298,6 +298,16 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 pub fn write_response<S: Write>(stream: &mut S, response: &HttpResponse) -> io::Result<()> {
+    write_response_with_body(stream, response, true)
+}
+
+/// Writes a response, optionally suppressing the body (for HEAD requests)
+/// while preserving the GET Content-Length.
+pub fn write_response_with_body<S: Write>(
+    stream: &mut S,
+    response: &HttpResponse,
+    include_body: bool,
+) -> io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\n",
         response.status,
@@ -320,12 +330,20 @@ pub fn write_response<S: Write>(stream: &mut S, response: &HttpResponse) -> io::
         head.push_str("\r\n");
     }
     // Deliberately no CORS headers, ever.
-    head.push_str("Cache-Control: no-store\r\n");
+    let has_cache_control = response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("cache-control"));
+    if !has_cache_control {
+        head.push_str("Cache-Control: no-store\r\n");
+    }
     head.push_str("X-Content-Type-Options: nosniff\r\n");
     head.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
     head.push_str("Connection: close\r\n\r\n");
     stream.write_all(head.as_bytes())?;
-    stream.write_all(&response.body)?;
+    if include_body {
+        stream.write_all(&response.body)?;
+    }
     stream.flush()
 }
 

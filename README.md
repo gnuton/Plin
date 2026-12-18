@@ -36,7 +36,17 @@ product. It is not yet a playable bundle.
   repair, host-plan, and Steam shortcut helpers. Test transport/resolver
   injection exists only in the library API; the binary never exposes a
   loopback-test network backdoor and only writes its token to the 0600 state
-  file (`$XDG_RUNTIME_DIR/plin/plind.json`).
+  file (`$XDG_RUNTIME_DIR/plin/plind.json`). `--web-dir web/dist` additionally
+  serves the built control UI same-origin from an allowlisted static tree,
+  injects the per-session token into the index placeholder, and enforces CSP,
+  loopback Host/Origin checks, `nosniff`, and no-store/immutable caching rules.
+- `web/`: Svelte 5 + TypeScript + Vite setup/control UI served by `plind`
+  (dashboard, setup guide, read-only display profiles, opt-in Open Tables
+  feed with explicit policy acceptance/validation/confirmed manual installs,
+  redacted diagnostics export, gamepad navigation helper, and component
+  tests). Token bootstrap reads the daemon-injected meta tag once into memory;
+  Vite dev mode shows a clear "Not served by plind" state without a fake token.
+  Production build and tests use no external network, fonts, or CDNs.
 - `plin-cli` (`plin` binary): `--version`, `validate-config`, `detect`,
   `feed validate|list|status|enable|disable|install|uninstall`, `launch`,
   `diagnostics export`, `profile apply`, `runtime verify`, `rollback`,
@@ -52,13 +62,16 @@ product. It is not yet a playable bundle.
 - `scripts/ci/test-daemon.sh`: daemon API/SSE/auth, launch supervisor, and CLI
   command integration tests with the fake VPX fixture (TI-11; temp dirs,
   loopback ephemeral ports, fixture transports, no live network).
+- `scripts/ci/test-web.sh`: locked pnpm install, Svelte/TypeScript typecheck,
+  Vitest component/unit tests, production build, and web artifact sanity
+  checks (TI-06 to TI-08; no live network).
 - `docs/`: architecture, requirements, delivery plan, CI/CD contract, and
   research.
 
-Not yet implemented in this slice: Svelte control UI, VPinFE integration,
-packaging artifacts, and GitHub Actions workflows. Those are planned for
-subsequent walking-skeleton steps; real engine/frontend/hardware/legal
-validation remains deferred to Phase 0/1 work.
+Not yet implemented in this slice: VPinFE integration, packaging artifacts,
+and GitHub Actions workflows. Those are planned for subsequent
+walking-skeleton steps; real engine/frontend/hardware/legal validation remains
+deferred to Phase 0/1 work.
 
 ## Quickstart (current walking skeleton)
 
@@ -101,9 +114,19 @@ cargo run --locked --manifest-path rust/Cargo.toml -p plin-cli --bin plin -- \
 cargo run --locked --manifest-path rust/Cargo.toml -p plin-cli --bin plin -- \
   backup --json
 
+# Control UI: install locked dependencies, test, and build (Node 22 / pnpm 10)
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web run dev   # dev shell shows "Not served by plind" (no fake token)
+bash scripts/ci/test-web.sh
+pnpm --dir web run build
+
 # Daemon (prints connection info without the token; token lives in the 0600 state file)
 cargo run --locked --manifest-path rust/Cargo.toml -p plind --bin plind -- \
   --listen-port 0
+
+# Serve the built UI same-origin with the real API (open the printed loopback URL)
+cargo run --locked --manifest-path rust/Cargo.toml -p plind --bin plind -- \
+  --listen-port 0 --web-dir web/dist
 
 # Format, lint, and test everything
 bash scripts/ci/rust.sh
@@ -120,11 +143,13 @@ procedure are documented in [feed/README.md](feed/README.md) and
 [feed/curation/CHECKLIST.md](feed/curation/CHECKLIST.md). The production private
 key stays offline outside the repository.
 
-The daemon serves the API contract that the Step 6 setup/control UI will use;
-the Svelte control UI and packaging workflows are still planned. Runtime
-`verify` requires `--keys-dir` with trusted runtime public key JSON files
-(`key_id`, `algorithm: "ed25519"`, `public_key` as 64-char hex or base64);
-no runtime trust keys are embedded in the walking skeleton.
+The daemon serves the real API used by the bundled Svelte setup/control UI;
+packaging workflows are still planned. The production web build (`web/dist`) is
+not committed; build it with `pnpm --dir web run build` before passing
+`--web-dir web/dist` to `plind`. Runtime `verify` requires `--keys-dir` with
+trusted runtime public key JSON files (`key_id`, `algorithm: "ed25519"`,
+`public_key` as 64-char hex or base64); no runtime trust keys are embedded in
+the walking skeleton.
 
 ## Documentation
 

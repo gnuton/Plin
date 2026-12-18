@@ -1297,6 +1297,21 @@ fn feed_api_enable_validate_install_events_and_info_preserved() {
     assert_eq!(validated_json["feed_version"], 1);
     assert_eq!(validated_json["entries"], 1);
     assert_eq!(validated_json["signatures"][0]["key_id"], "test-feed-key");
+    let summary = &validated_json["entry_summaries"][0];
+    assert_eq!(summary["id"], "org.plin.demo-table");
+    assert_eq!(summary["title"], "Plin Demo Table");
+    assert_eq!(summary["version"], "1.2.0");
+    assert_eq!(summary["license"], "CC-BY-4.0");
+    assert_eq!(summary["license_url"], "https://fixtures.example/license");
+    assert_eq!(summary["evidence_url"], "https://fixtures.example/evidence");
+    assert_eq!(summary["source_url"], "https://fixtures.example/source");
+    assert_eq!(summary["size_bytes"], 4096);
+    assert_eq!(
+        summary["attribution"],
+        "Plin Demo Table by Plin contributors, CC-BY-4.0"
+    );
+    assert_eq!(summary["installed"], false);
+    assert!(summary["installed_version"].is_null());
     assert!(!tampered.text().contains("Tampered"));
     // Validation must not install anything.
     assert!(!entry_dir.join("demo-table-1.2.0.vpx").exists());
@@ -1354,10 +1369,57 @@ fn feed_api_enable_validate_install_events_and_info_preserved() {
         "org.plin.demo-table"
     );
     assert_eq!(
+        status_json["installed"][0]["license_url"],
+        "https://fixtures.example/license"
+    );
+    assert_eq!(
+        status_json["installed"][0]["evidence_url"],
+        "https://fixtures.example/evidence"
+    );
+    assert_eq!(
+        status_json["installed"][0]["source_url"],
+        "https://fixtures.example/source"
+    );
+    assert_eq!(status_json["installed"][0]["download_url"], download_url);
+    assert_eq!(
+        status_json["installed"][0]["authors"][0],
+        "Plin contributors"
+    );
+    assert_eq!(status_json["installed"][0]["rom_free"], true);
+    assert_eq!(status_json["installed"][0]["automation_allowed"], true);
+    assert_eq!(
+        status_json["installed"][0]["provenance_path"],
+        daemon
+            .data_dir
+            .join("feed/provenance/org.plin.demo-table.json")
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert!(status_json["installed"][0]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|file| file["filename"] == "demo-table-1.2.0.vpx"));
+    assert_eq!(
         status_json["accepted_feed_versions"]["test.open-tables"]["feed_version"],
         1
     );
     assert!(!feed_status.text().contains(&daemon.token));
+    // Validation now reports the installed state/version for the entry.
+    let validated_after = post_json_raw(
+        &daemon,
+        "/api/v1/feed/validate",
+        &json!({"manifest_path": manifest_path}),
+    );
+    assert_eq!(validated_after.status, 200);
+    assert_eq!(
+        validated_after.json()["entry_summaries"][0]["installed"],
+        true
+    );
+    assert_eq!(
+        validated_after.json()["entry_summaries"][0]["installed_version"],
+        "1.2.0"
+    );
 
     let disabled_response = daemon.post_empty("/api/v1/feed/disable");
     assert_eq!(disabled_response.status, 200);

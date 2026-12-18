@@ -115,7 +115,21 @@ fn binary_lifecycle_auth_launch_second_instance_and_sigterm_cleanup() {
     let fake_log = dir.path().join("fake.json");
     let stdout_path = dir.path().join("plind.stdout");
     let stderr_path = dir.path().join("plind.stderr");
-    let web_dir = dir.path().join("reserved-web");
+    let web_dir = dir.path().join("web");
+    fs::create_dir_all(web_dir.join("assets")).unwrap();
+    fs::write(
+        web_dir.join("index.html"),
+        format!(
+            "<!doctype html><html><head>{}<script type=\"module\" src=\"/assets/index-abc12345.js\"></script></head><body><div id=\"app\"></div></body></html>",
+            plind::SESSION_PLACEHOLDER
+        ),
+    )
+    .unwrap();
+    fs::write(
+        web_dir.join("assets/index-abc12345.js"),
+        b"document.getElementById('app').textContent='ok';",
+    )
+    .unwrap();
     let repo = repo_root();
 
     let stdout_file = File::create(&stdout_path).unwrap();
@@ -212,15 +226,89 @@ fn binary_lifecycle_auth_launch_second_instance_and_sigterm_cleanup() {
     assert_eq!(status.status, 200);
     let status_json = status.json();
     assert_eq!(status_json["config"]["valid"], true);
-    assert_eq!(status_json["web_dir_reserved"], true);
+    assert_eq!(status_json["web_ui"]["enabled"], true);
     assert_eq!(
         status_json["session"]["unix_socket"].as_str().unwrap(),
         socket_path.to_string_lossy()
     );
     assert!(!status.text().contains(&token));
-    // Reserved web dir is not served in Step 5.
+
+    // The built web UI is served same-origin with the per-session token
+    // injected into the index placeholder only.
     let root = tcp_request(port, "GET", "/", RequestOptions::default(), b"");
-    assert_eq!(root.status, 404);
+    assert_eq!(root.status, 200, "{}", root.text());
+    assert_eq!(
+        root.header("content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(root.header("cache-control"), Some("no-store"));
+    assert_eq!(root.header("x-frame-options"), Some("DENY"));
+    assert_eq!(root.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(root.header("x-content-type-options"), Some("nosniff"));
+    let csp = root.header("content-security-policy").unwrap();
+    assert!(csp.contains("default-src 'self'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(!csp.contains("unsafe-inline"));
+    assert!(!csp.contains("unsafe-eval"));
+    assert!(root
+        .text()
+        .contains(&format!(r#"<meta name="plin-session" content="{token}">"#)));
+    assert!(!root.text().contains("__PLIN_TOKEN__"));
+    assert!(root.header("access-control-allow-origin").is_none());
+    let asset = tcp_request(
+        port,
+        "GET",
+        "/assets/index-abc12345.js",
+        RequestOptions::default(),
+        b"",
+    );
+    assert_eq!(asset.status, 200);
+    assert_eq!(
+        asset.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(
+        asset.header("cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
+    assert_eq!(asset.header("x-content-type-options"), Some("nosniff"));
+    assert!(!asset.text().contains(&token));
+    let missing = tcp_request(
+        port,
+        "GET",
+        "/assets/missing-abc12345.js",
+        RequestOptions::default(),
+        b"",
+    );
+    assert_eq!(missing.status, 404);
+    assert!(!missing.text().contains(&token));
+    // Static UI routes reject non-GET/HEAD and foreign origins.
+    let post_root = tcp_request(port, "POST", "/", RequestOptions::default(), b"");
+    assert_eq!(post_root.status, 405);
+    assert_eq!(post_root.header("allow"), Some("GET, HEAD"));
+    let foreign_origin = tcp_request(
+        port,
+        "GET",
+        "/",
+        RequestOptions {
+            host: None,
+            headers: vec![("Origin", "http://evil.example")],
+        },
+        b"",
+    );
+    assert_eq!(foreign_origin.status, 403);
+    let bad_host = tcp_request(
+        port,
+        "GET",
+        "/",
+        RequestOptions {
+            host: Some("evil.example"),
+            headers: Vec::new(),
+        },
+        b"",
+    );
+    assert_eq!(bad_host.status, 403);
+    assert!(!bad_host.text().contains(&token));
 
     // Unix socket serves the same API.
     let unix_status = unix_request(
