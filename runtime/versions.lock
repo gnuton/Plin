@@ -1,0 +1,61 @@
+{
+  "schema": "plin-runtime-versions-v1",
+  "status": "scaffold-pending-VG-1",
+  "verified": false,
+  "note": "Static walking-skeleton scaffold only; NOT YET VERIFIED. No real VPX 10.9 source build, plugin load check, or ELF/glibc gate run exists in this slice. Full commit SHA, source digest, base image digest, toolchain versions, and build outputs must be locked from VG-1 evidence before any runtime artifact is claimed.",
+  "verification_gate": "VG-1",
+  "adapter": "vpx109",
+  "runtime_id": "vpx-10.9.0-7328-plin.1",
+  "upstream": {
+    "repository": "https://github.com/vpinball/vpinball.git",
+    "tag": "v10.9.0-7328-01908a0fb",
+    "short_commit": "01908a0fb",
+    "full_commit": null,
+    "source_archive_sha256": null
+  },
+  "build_environment": {
+    "base": "ubuntu:22.04",
+    "base_image_digest": null,
+    "glibc_floor": "2.35",
+    "containerfile": "runtime/Containerfile",
+    "toolchain": {
+      "status": "pending-VG-1",
+      "compiler": null,
+      "cmake": null,
+      "ninja": null,
+      "runtime_cxx_policy": "statically link or bundle libstdc++/libgcc_s; no host GLIBCXX_3.4.32 dependency"
+    }
+  },
+  "elf_audit": {
+    "script": "runtime/scripts/audit-elf.sh",
+    "max_glibc": "2.35",
+    "max_glibcxx": "3.4.30",
+    "status": "scaffold-only-tested-with-stub-objdump-fixtures",
+    "real_vpx_binary_audited": false
+  },
+  "expected_plugins": [
+    "alphadmd",
+    "altsound",
+    "b2s",
+    "dmdutil",
+    "dof",
+    "flexdmd",
+    "helloscript",
+    "helloworld",
+    "inspector",
+    "nixie",
+    "pinmame",
+    "pup",
+    "remote-control",
+    "serum",
+    "upscaledmd",
+    "vni",
+    "wmp"
+  ],
+  "deferred": [
+    "Full commit SHA lock and source digest verification (VG-1)",
+    "Digest-pinned base image and toolchain package lock (VG-1)",
+    "Real CMake build, plugin load verification, and test-table launch (VG-1)",
+    "Real ELF/GLIBC report, source archive/patches, SBOM, and signature manifest (VG-1/VG-6)"
+  ]
+}

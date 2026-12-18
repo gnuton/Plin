@@ -1,0 +1,54 @@
+{
+  "schema": "plin-vpinfe-upstream-lock-v1",
+  "status": "scaffold-pending-VG-3",
+  "note": "Static pin only. VPinFE and Chromium are NOT vendored in this repository; integration build steps below are deferred to VG-3 and are not claimed implemented or tested.",
+  "upstream": {
+    "name": "VPinFE",
+    "repository": "https://github.com/vpinfe/vpinfe",
+    "tag": "v3.0.0",
+    "version": "3.0.0",
+    "released": "2026-12-14",
+    "license": "MIT",
+    "commit": null,
+    "chromium": {
+      "status": "pending-lock-and-build-at-VG-3",
+      "version": null,
+      "note": "Full build with pinned Chromium is required by the architecture; no Chromium binary or dependency inventory is added in this slice."
+    }
+  },
+  "downstream": {
+    "target_repository": "https://github.com/gnuton/plin-vpinfe",
+    "target_tag": "3.0.0-plin.1",
+    "fork_status": "deferred-VG-3",
+    "notice_requirement": "Preserve the upstream VPinFE MIT license and copyright notice in the downstream fork and release notices.",
+    "patches": [],
+    "integration_build_steps": [
+      {
+        "step": "Pin VPinFE v3.0.0 source and full commit; create downstream 3.0.0-plin.1 baseline",
+        "status": "deferred-VG-3"
+      },
+      {
+        "step": "Add minimal patch series for external launcher, Manager write-pause, disabled VPinFE VPX/compositor writers, disabled automatic updater, and localhost/token Manager default",
+        "status": "deferred-VG-3"
+      },
+      {
+        "step": "Build full VPinFE with pinned Chromium and record Chromium version/digests and license inventory",
+        "status": "deferred-VG-3"
+      },
+      {
+        "step": "Wire plin-bridge extension and external `plin launch <table-id>` flow; validate window hide/restore and active table events",
+        "status": "deferred-VG-3"
+      },
+      {
+        "step": "Validate controller navigation, 1,000-table synthetic library, startup/memory/fps budgets, and no VPinFE ownership writes through Plin paths",
+        "status": "deferred-VG-3"
+      }
+    ]
+  },
+  "boundary": {
+    "vends_upstream": false,
+    "vends_chromium": false,
+    "library_owner": "VPinFE writes .info Info/User fields, the manifest, and the table library; Plin never writes .info.",
+    "plaque_note": "VPinFE 3.0.0 is pinned by reference only; its license/notice and Chromium dependency audit must be completed at VG-3/VG-6."
+  }
+}

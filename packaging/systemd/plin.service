@@ -1,0 +1,12 @@
+[Unit]
+Description=Plin local daemon (loopback API, launch supervisor, web UI)
+Documentation=file:/usr/share/doc/plin/README.md
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/plind
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

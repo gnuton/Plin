@@ -1,0 +1,36 @@
+# SCAFFOLD ONLY — NOT YET VERIFIED / DEFERRED TO VALIDATION GATE VG-4
+# -------------------------------------------------------------------
+# Static prototype manifest for the Plin Flatpak app ID io.github.gnuton.Plin.
+# It is intentionally NOT buildable in the walking-skeleton slice:
+#   - runtime branch is a placeholder (Freedesktop 25.08; audit/pin at VG-4)
+#   - cargo crates and web production bundle sources are not generated/locked
+#   - no Flatpak/OSTree build or clean-host install test has been run
+# Keep finish-args aligned with the architecture default R1 permission set.
+# Do NOT add --filesystem=host/home, --share=network, --device=all/usb,
+# session/system bus access, or org.freedesktop.Flatpak talk-name
+# (no flatpak-spawn --host hole).
+app-id: io.github.gnuton.Plin
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+command: plin
+finish-args:
+  # R1 default sandbox: GPU, input, display sockets, audio, IPC only.
+  - --share=ipc
+  - --socket=wayland
+  - --socket=x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --device=input
+modules:
+  - name: plin
+    buildsystem: simple
+    # TODO(VG-4): replace this scaffold with pinned local source modules
+    # generated offline from committed lockfiles (e.g. flatpak-cargo-generator
+    # for rust/Cargo.lock, pinned production web bundle, pinned runtime assets)
+    # and verified build/install commands. Keep build offline-capable and
+    # reproducible; no network fetching inside the sandbox at runtime.
+    sources: []
+    build-commands:
+      - echo "io.github.gnuton.Plin Flatpak manifest is a VG-4 scaffold and is not buildable yet; see packaging/flatpak/README.md" >&2
+      - exit 1

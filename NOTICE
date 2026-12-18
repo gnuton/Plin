@@ -8,10 +8,14 @@ LICENSE for the full license text.
 Third-party components
 ----------------------
 
-Third-party component attribution and license notices are pending. No
-third-party runtime, engine, frontend, table, ROM, media, or other content is
-bundled in this repository at this walking-skeleton stage. As third-party
-components are added, their licenses, notices, source links, and SBOM entries
-will be recorded here and in the release notices.
+No third-party runtime, engine, frontend, table, ROM, media, or other content
+is bundled in this repository at this walking-skeleton stage. Release artifacts
+statically link third-party Rust and web build dependencies; a preliminary
+offline-generated compliance inventory lives in legal/license-inventory.json,
+legal/NOTICES.txt, and legal/SBOM.json. Those files are walking-skeleton
+artifacts pending the VG-6 legal audit and are not a completed legal audit.
+As real runtime, frontend, and other components are added, their licenses,
+notices, source links, and SBOM entries will be recorded here and in the
+release notices.
 
 "Plin" is a working codename pending trademark and namespace clearance.

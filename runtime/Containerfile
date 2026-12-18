@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1
+#
+# SCAFFOLD ONLY — NOT YET VERIFIED / DEFERRED TO VALIDATION GATE VG-1
+# -------------------------------------------------------------------
+# This is a static Ubuntu 22.04 (glibc 2.35) build-environment scaffold for a
+# pinned VPX 10.9-line source build. No CI job builds or tests this file in the
+# walking-skeleton slice, and no runtime artifact is claimed from it.
+#
+# Before using this file at VG-1, lock and verify:
+#   - base image digest: ubuntu:22.04@sha256:<to-be-locked-at-VG-1>
+#   - full 40-character VPX commit SHA for tag v10.9.0-7328-01908a0fb
+#     (upstream short commit recorded in docs: 01908a0fb)
+#   - source archive SHA-256, compiler/CMake/Ninja/library package versions
+#   - plugin build list and load verification, ELF/GLIBC audit report
+#     (max GLIBC <= 2.35, no host GLIBCXX leak), and reproducibility hash
+# Do not fabricate a commit SHA or image digest here; both remain unset until
+# VG-1 evidence exists.
+
+FROM ubuntu:22.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG VPX_REPO=https://github.com/vpinball/vpinball.git
+ARG VPX_TAG=v10.9.0-7328-01908a0fb
+# Short commit from upstream tag v10.9.0-7328-01908a0fb (see docs/03 §6).
+ARG VPX_SHORT_COMMIT=01908a0fb
+# TODO(VG-1): set to the verified full 40-character commit SHA; empty on purpose.
+ARG VPX_FULL_COMMIT=
+# TODO(VG-1): pin the base image digest and exact toolchain/package versions
+# from VG-1 build evidence; placeholders are intentionally not fabricated.
+ARG UBUNTU_IMAGE_DIGEST=
+ARG TOOLCHAIN_LOCK=pending-vg1
+ARG GCC_VERSION=pending-vg1
+ARG CMAKE_VERSION=pending-vg1
+ARG NINJA_VERSION=pending-vg1
+
+# TODO(VG-1): lock apt package versions/snapshot to the verified build image.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        curl \
+        git \
+        ninja-build \
+        pkg-config \
+        python3 \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+# Fail clearly until VG-1 records the full verified commit SHA.
+RUN test -n "${VPX_FULL_COMMIT}" || { \
+      echo "VG-1 scaffold: VPX_FULL_COMMIT is not locked; see runtime/README.md" >&2; \
+      exit 1; \
+    }
+
+# Fetch the pinned upstream tag; verify the checked-out commit at VG-1.
+RUN git clone --filter=blob:none --no-checkout "${VPX_REPO}" /src/vpinball \
+    && cd /src/vpinball \
+    && git fetch --depth 1 origin "refs/tags/${VPX_TAG}" \
+    && git checkout --detach FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "${VPX_FULL_COMMIT}" \
+    && case "$(git rev-parse --short=9 HEAD)" in \
+         "${VPX_SHORT_COMMIT}"*) : ;; \
+         *) echo "commit does not match recorded short commit ${VPX_SHORT_COMMIT}" >&2; exit 1 ;; \
+       esac
+
+# TODO(VG-1): add verified CMake configure/build/install commands, the pinned
+# plugin list from runtime/versions.lock, bundled/static C++ runtime staging,
+# and the ELF report produced with runtime/scripts/audit-elf.sh. This scaffold
+# intentionally stops before building or shipping any VPX binary.
+
+CMD ["/bin/bash"]

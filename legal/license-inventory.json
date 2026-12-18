@@ -1,0 +1,309 @@
+{
+  "schema": "plin-license-inventory-v1",
+  "status": "walking-skeleton-pending-VG-6-legal-audit",
+  "note": "Preliminary walking-skeleton inventory of declared direct dependencies and known component status. It is generated from committed metadata and lockfiles and is not a completed legal audit. Transitive dependencies and deferred upstream components remain NOASSERTION / see upstream pending VG-6 and AC-10.",
+  "product": {
+    "name": "Plin",
+    "version": "0.1.0-alpha.1",
+    "license": "GPL-3.0-or-later",
+    "repository": "https://github.com/gnuton/Plin",
+    "copyright": "Copyright (C) 2026 Plin contributors",
+    "license_file": "LICENSE",
+    "notice_file": "NOTICE"
+  },
+  "audit": {
+    "status": "not-completed",
+    "gate": "VG-6",
+    "requirement": "AC-10",
+    "statement": "Preliminary offline inventory only. Final counsel review, file-level license audit of upstream components, and complete transitive notice texts are pending VG-6."
+  },
+  "direct_dependencies": [
+    {
+      "ecosystem": "rust",
+      "name": "base64",
+      "version": "0.22.1",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "clap",
+      "version": "4.6.10",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "ed25519-dalek",
+      "version": "2.2.0",
+      "license": "BSD-3-Clause",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "flate2",
+      "version": "1.1.11",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "getrandom",
+      "version": "0.2.17",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "rustix",
+      "version": "1.1.6",
+      "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "semver",
+      "version": "1.0.28",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "serde",
+      "version": "1.0.230",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "serde_json",
+      "version": "1.0.157",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "sha2",
+      "version": "0.10.9",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "signal-hook",
+      "version": "0.3.18",
+      "license": "Apache-2.0/MIT",
+      "license_normalized": "Apache-2.0 OR MIT",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field; legacy slash dual-license notation)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "tar",
+      "version": "0.4.47",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "tempfile",
+      "version": "3.27.0",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "thiserror",
+      "version": "2.0.21",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "toml",
+      "version": "0.8.23",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "ureq",
+      "version": "2.12.1",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "rust",
+      "name": "url",
+      "version": "2.5.9",
+      "license": "MIT OR Apache-2.0",
+      "license_source": "Cargo.lock and local crates.io package metadata (Cargo.toml license field)",
+      "declared_in": "rust/Cargo.toml"
+    },
+    {
+      "ecosystem": "npm",
+      "name": "svelte",
+      "version": "5.61.1",
+      "license": "MIT",
+      "license_source": "web/package.json and local package metadata (package.json license field)",
+      "declared_in": "web/package.json",
+      "dependency_type": "dependencies"
+    },
+    {
+      "ecosystem": "npm",
+      "name": "@sveltejs/ts-content-mapper",
+      "version": "0.2.1",
+      "license": "MIT",
+      "license_source": "web/package.json and local package metadata (package.json license field)",
+      "declared_in": "web/package.json",
+      "dependency_type": "devDependencies"
+    },
+    {
+      "ecosystem": "npm",
+      "name": "@sveltejs/vite-plugin-svelte",
+      "version": "7.3.3",
+      "license": "MIT",
+      "license_source": "web/package.json and local package metadata (package.json license field)",
+      "declared_in": "web/package.json",
+      "dependency_type": "devDependencies"
+    },
+    {
+      "ecosystem": "npm",
+      "name": "@testing-library/dom",
+      "version": "10.4.2",
+      "license": "MIT",
+      "license_source": "web/package.json and local package metadata (package.json license field)",
+      "declared_in": "web/package.json",
+      "dependency_type": "devDependencies"
+    },
+    {
+      "ecosystem": "npm",
+      "name": "@testing-library/jest-dom",
+      "version": "8.0.0",
+      "license": "MIT",
+      "license_source": "web/package.json and local package metadata (package.json license field)",
+      "declared_in": "web/package.json",
+      "dependency_type": "devDependencies"
+    },
+    {
+      "ecosystem": "npm",
+      "name": "@testing-library/svelte",
+      "version": "5.4.2",
+      "license": "MIT",
+      "license_source": "web/package.json and local package metadata (package.json license field)",
+      "declared_in": "web/package.json",
+      "dependency_type": "devDependencies"
+    },
+    {
+      "ecosystem": "npm",
+      "name": "@tsconfig/svelte",
+      "version": "5.0.9",
+      "license": "MIT",
+      "license_source": "web/package.json and local package metadata (package.json license field)",
+      "declared_in": "web/package.json",
+      "dependency_type": "devDependencies"
+    },
+    {
+      "ecosystem": "npm",
+      "name": "jsdom",
+      "version": "31.3.0",
+      "license": "MIT",
+      "license_source": "web/package.json and local package metadata (package.json license field)",
+      "declared_in": "web/package.json",
+      "dependency_type": "devDependencies"
+    },
+    {
+      "ecosystem": "npm",
+      "name": "svelte-check",
+      "version": "4.8.1",
+      "license": "MIT",
+      "license_source": "web/package.json and local package metadata (package.json license field)",
+      "declared_in": "web/package.json",
+      "dependency_type": "devDependencies"
+    },
+    {
+      "ecosystem": "npm",
+      "name": "typescript",
+      "version": "7.1.2",
+      "license": "Apache-2.0",
+      "license_source": "web/package.json and local package metadata (package.json license field)",
+      "declared_in": "web/package.json",
+      "dependency_type": "devDependencies"
+    },
+    {
+      "ecosystem": "npm",
+      "name": "vite",
+      "version": "8.4.4",
+      "license": "MIT",
+      "license_source": "web/package.json and local package metadata (package.json license field)",
+      "declared_in": "web/package.json",
+      "dependency_type": "devDependencies"
+    },
+    {
+      "ecosystem": "npm",
+      "name": "vitest",
+      "version": "5.1.2",
+      "license": "MIT",
+      "license_source": "web/package.json and local package metadata (package.json license field)",
+      "declared_in": "web/package.json",
+      "dependency_type": "devDependencies"
+    }
+  ],
+  "deferred_components": [
+    {
+      "name": "Visual Pinball X 10.9-line runtime (VPinballX_BGFX and plugins)",
+      "status": "not built or bundled in walking skeleton; deferred to VG-1",
+      "license": "NOASSERTION",
+      "license_note": "Upstream is mixed GPLv3+ with residual old-MAME-like non-commercial files and third-party libraries; file-level audit pending VG-6. See docs/03-architecture-decision.md §10 and runtime/versions.lock.",
+      "source": "https://github.com/vpinball/vpinball"
+    },
+    {
+      "name": "VPinFE 3.0.0",
+      "status": "not vendored; pinned in frontend/vpinfe/upstream.lock; build and integration deferred to VG-3",
+      "license": "MIT",
+      "license_source": "Upstream VPinFE v3.0.0 metadata recorded in docs/03-architecture-decision.md §7; preserve upstream notice in downstream fork.",
+      "source": "https://github.com/vpinfe/vpinfe"
+    },
+    {
+      "name": "Chromium (pinned build for VPinFE)",
+      "status": "not vendored; deferred to VG-3",
+      "license": "NOASSERTION",
+      "license_note": "Upstream Chromium and bundled dependency notices to be inventoried when pinned at VG-3/VG-6.",
+      "source": "https://www.chromium.org/"
+    },
+    {
+      "name": "vpxtool",
+      "status": "not bundled in walking skeleton; planned pinned CLI",
+      "license": "Apache-2.0",
+      "license_source": "docs/03-architecture-decision.md §10 and docs/research/01-engines.md; verify at VG-6.",
+      "source": "https://github.com/francisdb/vpxtool"
+    }
+  ],
+  "generator": {
+    "name": "scripts/ci/generate_notices.py",
+    "wrapper": "scripts/ci/generate-notices.sh",
+    "network": "none",
+    "inputs": [
+      "legal/license-inventory.json",
+      "rust/Cargo.toml",
+      "rust/Cargo.lock",
+      "web/package.json",
+      "web/pnpm-lock.yaml"
+    ]
+  }
+}

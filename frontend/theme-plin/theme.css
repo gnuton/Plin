@@ -1,0 +1,84 @@
+/*
+ * Plin theme skeleton — original Plin work, GPL-3.0-or-later.
+ * Scaffold only: VPinFE 3.0.0 theme contract alignment is deferred to VG-3.
+ * No remote fonts, CDN assets, or third-party artwork are used.
+ */
+
+:root {
+  --plin-bg: #0b1020;
+  --plin-panel: #131b2f;
+  --plin-panel-raised: #1c2742;
+  --plin-text: #f3f6ff;
+  --plin-muted: #aab6d4;
+  --plin-accent: #59d8ff;
+  --plin-focus: #ffe066;
+  --plin-danger: #ff8a8a;
+  --plin-radius: 0.75rem;
+  --plin-font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+.plin-theme,
+.plin-theme * {
+  box-sizing: border-box;
+}
+
+.plin-theme {
+  margin: 0;
+  min-height: 100%;
+  background: radial-gradient(circle at top, #182446 0%, var(--plin-bg) 62%);
+  color: var(--plin-text);
+  font-family: var(--plin-font);
+}
+
+.plin-screen {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  padding: 2rem;
+}
+
+.plin-screen--backglass,
+.plin-screen--scoreview,
+.plin-screen--topper {
+  padding: 1rem;
+}
+
+.plin-title {
+  margin: 0;
+  font-size: clamp(1.5rem, 3vw, 3rem);
+  letter-spacing: 0.04em;
+}
+
+.plin-card {
+  background: linear-gradient(135deg, var(--plin-panel-raised), var(--plin-panel));
+  border: 1px solid rgba(170, 182, 212, 0.2);
+  border-radius: var(--plin-radius);
+  padding: 1rem 1.25rem;
+}
+
+.plin-focusable:focus-visible {
+  outline: 3px solid var(--plin-focus);
+  outline-offset: 3px;
+}
+
+.plin-attract {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+}
+
+.plin-attract__mark {
+  color: var(--plin-accent);
+  font-size: clamp(2rem, 6vw, 5rem);
+  font-weight: 700;
+  letter-spacing: 0.12em;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plin-theme *,
+  .plin-theme *::before,
+  .plin-theme *::after {
+    animation-duration: 0.001ms !important;
+    transition-duration: 0.001ms !important;
+  }
+}
