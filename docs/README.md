@@ -2,8 +2,8 @@
 
 - **Working name:** Plin (pending trademark and namespace clearance)
 - **Date:** 2026-12-18
-- **Status:** Execution in progress for a scoped walking skeleton (a slice of Phase 0/1 work). Documentation is amended for the Open Tables feed, CI/CD, and review loops; implementation proceeds through nine sequential steps with fresh review at each step. Phase 0 validation gates and real runtime, frontend, packaging, hardware, and legal validation remain deferred.
-- **Next step:** Complete the walking skeleton steps from repository bootstrap through CI and packaging, verify `main` is green in GitHub Actions, then tag `v0.1.0-alpha.1` to exercise the release workflow. The walking skeleton does not close Phase 0 or RG-0.
+- **Status:** Scoped walking-skeleton steps 1–9 are complete; `v0.1.0-alpha.1` is the walking-skeleton prerelease being published from the verified `main` commit. This is a slice of Phase 0/1 work with fixtures and fake stubs: Phase 0 validation gates VG-1–VG-7, real VPX/VPinFE/Flatpak/hardware/legal validation, and RG-0/RG-1 closure remain deferred.
+- **Next step:** Publish and verify the `v0.1.0-alpha.1` walking-skeleton prerelease from the green GitHub Actions `main` commit, then proceed to real Phase 0 validation gates (VG-1–VG-7). The walking skeleton does not close Phase 0 or RG-0.
 
 ## The short version
 

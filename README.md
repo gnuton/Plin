@@ -8,10 +8,11 @@ runtime/frontend/Flatpak work. It is not yet a playable bundle.
 
 - **Repository:** <https://github.com/gnuton/Plin.git>
 - **Status:** walking skeleton (a slice of Phase 0/1 work; it does not close
-  Phase 0, RG-0, or RG-1). GitHub Actions workflows are defined in
-  `.github/workflows/` and the local aggregate is `scripts/ci/verify.sh`;
-  remote Actions run evidence will be recorded after the final push (Step 9),
-  and local checks passing are not a claim that Actions already ran.
+  Phase 0, RG-0, or RG-1). Scoped walking-skeleton steps 1–9 are complete;
+  GitHub Actions workflows are defined in `.github/workflows/` and the local
+  aggregate is `scripts/ci/verify.sh`. Release target `v0.1.0-alpha.1` is the
+  walking-skeleton prerelease built and published by the release workflow from
+  the verified `main` commit.
 - **License:** GPL-3.0-or-later (`LICENSE`); see `NOTICE` and `legal/`
 - **Pinned toolchains:** Rust 1.100.1 (`rust-toolchain.toml`), Node 22
   (`.nvmrc`, `web/.node-version`), pnpm 10.34.9 (`web/package.json`)
@@ -79,8 +80,9 @@ runtime/frontend/Flatpak work. It is not yet a playable bundle.
 Deferred beyond this slice: real VPX 10.9 build/glibc 2.35 gate (VG-1), real
 VPinFE 3.0.0/Chromium build and integration (VG-3), real Flatpak/OSTree/AppImage
 builds (VG-4), display/hardware/input validation gates, VG-6 final legal audit,
-the optional GHCR container image (no verified Dockerfile yet), and the actual
-remote GitHub Actions run/tag-publish evidence (Step 9).
+and the optional GHCR container image (no verified Dockerfile yet). Publishing
+and verifying the `v0.1.0-alpha.1` walking-skeleton prerelease is the final
+Step 9 action on GitHub Actions for this slice.
 
 ## Quickstart (current walking skeleton)
 
@@ -197,8 +199,10 @@ fails.
   keys are used. Dry-run branch dispatches package artifacts without requiring
   a tag and never publish.
 - The optional GHCR container image job is omitted because no reviewed
-  Dockerfile/image smoke test exists yet. Remote Actions runs are not claimed
-  until Step 9 pushes the repository and records the run evidence.
+  Dockerfile/image smoke test exists yet. The scheduled dry-run and
+  `v0.1.0-alpha.1` walking-skeleton prerelease publish exercise these
+  workflows from the verified `main` commit; run and release URLs are recorded
+  on GitHub, not in this file.
 
 ## Packaging and release artifacts
 

@@ -80,6 +80,7 @@ RG-0, or RG-1, and it is not yet a playable bundle.
   AppImage builds (VG-4), hardware/display/input validation gates, the optional
   GHCR container image (no verified Dockerfile yet), and VG-6 final legal
   audit.
-- Local checks pass before commit; GitHub Actions runs and the
-  `v0.1.0-alpha.1` prerelease publish are remote evidence recorded after the
-  Step 9 push, not claimed here.
+- Local checks pass before commit. Release target `v0.1.0-alpha.1` is the
+  walking-skeleton prerelease; GitHub Actions CI, the release dry-run, and the
+  prerelease publish are exercised from the verified `main` commit, with run
+  and release evidence recorded on GitHub.
