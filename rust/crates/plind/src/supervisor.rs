@@ -907,16 +907,39 @@ impl Drop for ChildGuard {
     }
 }
 
-fn transition<F>(report: &mut LaunchReport, state: LaunchState, observer: &mut F)
-where
-    F: FnMut(LaunchProgress),
-{
+fn apply_transition(report: &mut LaunchReport, state: LaunchState) {
     report.state = state;
     report.transitions.push(StateTransition {
         state,
         timestamp: now_rfc3339(),
     });
+}
+
+fn transition<F>(report: &mut LaunchReport, state: LaunchState, observer: &mut F)
+where
+    F: FnMut(LaunchProgress),
+{
+    apply_transition(report, state);
     observer(LaunchProgress::State(state, report.clone()));
+}
+
+fn finish_report<F>(
+    data_dir: &Path,
+    report: &mut LaunchReport,
+    final_state: LaunchState,
+    cancel: &CancelFlag,
+    observer: &mut F,
+) where
+    F: FnMut(LaunchProgress),
+{
+    if report.finished_at.is_none() {
+        report.finished_at = Some(now_rfc3339());
+    }
+    apply_transition(report, final_state);
+    persist_report(data_dir, report);
+    cancel.mark_finished();
+    observer(LaunchProgress::State(final_state, report.clone()));
+    observer(LaunchProgress::Completed(report.clone()));
 }
 
 fn fail_early<F>(
@@ -931,7 +954,6 @@ fn fail_early<F>(
     if report.state != LaunchState::Cleanup {
         transition(report, LaunchState::Cleanup, observer);
     }
-    transition(report, LaunchState::Failed, observer);
 }
 
 fn early_cancel_if_requested<F>(
@@ -965,16 +987,10 @@ where
     report.timed_out = false;
     report.success = false;
     report.error_summary = Some("launch cancelled by request".to_string());
-    if report.finished_at.is_none() {
-        report.finished_at = Some(now_rfc3339());
-    }
     if report.state != LaunchState::Cleanup {
         transition(report, LaunchState::Cleanup, observer);
     }
-    transition(report, LaunchState::Cancelled, observer);
-    persist_report(data_dir, report);
-    cancel.mark_finished();
-    observer(LaunchProgress::Completed(report.clone()));
+    finish_report(data_dir, report, LaunchState::Cancelled, cancel, observer);
     report.clone()
 }
 
@@ -1102,10 +1118,13 @@ where
     if let Err(error) = validate_launch_request(request) {
         report.started_at = now_rfc3339();
         fail_early(&mut report, &error, &redaction, &mut observer);
-        report.finished_at = Some(now_rfc3339());
-        persist_report(&data_dir, &mut report);
-        cancel.mark_finished();
-        observer(LaunchProgress::Completed(report.clone()));
+        finish_report(
+            &data_dir,
+            &mut report,
+            LaunchState::Failed,
+            cancel,
+            &mut observer,
+        );
         return report;
     }
 
@@ -1119,10 +1138,13 @@ where
         Ok(prepared) => prepared,
         Err(error) => {
             fail_early(&mut report, &error, &redaction, &mut observer);
-            report.finished_at = Some(now_rfc3339());
-            persist_report(&data_dir, &mut report);
-            cancel.mark_finished();
-            observer(LaunchProgress::Completed(report.clone()));
+            finish_report(
+                &data_dir,
+                &mut report,
+                LaunchState::Failed,
+                cancel,
+                &mut observer,
+            );
             return report;
         }
     };
@@ -1141,10 +1163,13 @@ where
         Ok(artifacts) => artifacts,
         Err(error) => {
             fail_early(&mut report, &error, &redaction, &mut observer);
-            report.finished_at = Some(now_rfc3339());
-            persist_report(&data_dir, &mut report);
-            cancel.mark_finished();
-            observer(LaunchProgress::Completed(report.clone()));
+            finish_report(
+                &data_dir,
+                &mut report,
+                LaunchState::Failed,
+                cancel,
+                &mut observer,
+            );
             return report;
         }
     };
@@ -1169,10 +1194,13 @@ where
         Ok(value) => value,
         Err(error) => {
             fail_early(&mut report, &error, &redaction, &mut observer);
-            report.finished_at = Some(now_rfc3339());
-            persist_report(&data_dir, &mut report);
-            cancel.mark_finished();
-            observer(LaunchProgress::Completed(report.clone()));
+            finish_report(
+                &data_dir,
+                &mut report,
+                LaunchState::Failed,
+                cancel,
+                &mut observer,
+            );
             return report;
         }
     };
@@ -1181,10 +1209,13 @@ where
         Ok(value) => value,
         Err(error) => {
             fail_early(&mut report, &error, &redaction, &mut observer);
-            report.finished_at = Some(now_rfc3339());
-            persist_report(&data_dir, &mut report);
-            cancel.mark_finished();
-            observer(LaunchProgress::Completed(report.clone()));
+            finish_report(
+                &data_dir,
+                &mut report,
+                LaunchState::Failed,
+                cancel,
+                &mut observer,
+            );
             return report;
         }
     };
@@ -1215,10 +1246,13 @@ where
                 ),
             );
             fail_early(&mut report, &error, &redaction, &mut observer);
-            report.finished_at = Some(now_rfc3339());
-            persist_report(&data_dir, &mut report);
-            cancel.mark_finished();
-            observer(LaunchProgress::Completed(report.clone()));
+            finish_report(
+                &data_dir,
+                &mut report,
+                LaunchState::Failed,
+                cancel,
+                &mut observer,
+            );
             return report;
         }
     };
@@ -1346,11 +1380,7 @@ where
         report.error_summary = Some(redaction.redact(error));
     }
     report.finished_at = Some(now_rfc3339());
-    transition(&mut report, final_state, &mut observer);
-
-    persist_report(&data_dir, &mut report);
-    cancel.mark_finished();
-    observer(LaunchProgress::Completed(report.clone()));
+    finish_report(&data_dir, &mut report, final_state, cancel, &mut observer);
     report
 }
 
@@ -1492,6 +1522,17 @@ impl Supervisor {
                                 if let Some(active) = inner.active.as_mut() {
                                     if active.launch_id == progress_id {
                                         active.report = report.clone();
+                                    }
+                                }
+                                if state.is_terminal()
+                                    && !inner
+                                        .history
+                                        .iter()
+                                        .any(|existing| existing.launch_id == report.launch_id)
+                                {
+                                    inner.history.push(report.clone());
+                                    while inner.history.len() > MAX_HISTORY {
+                                        inner.history.remove(0);
                                     }
                                 }
                                 drop(inner);
