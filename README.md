@@ -26,8 +26,22 @@ product. It is not yet a playable bundle.
   Ed25519 verification, SPDX/license/attestation curation policy, host/IP/URL
   and redirect download guards, payload allowlist, private staging, atomic
   install/uninstall with provenance and attribution, and opt-in feed state.
-- `plin-cli` (`plin` binary): `--version`, `validate-config <path> [--json]`,
-  `detect [--json]`, and `feed validate|list|status|enable|disable|install|uninstall`.
+- `plin-vpx`, `plin-display`, and `plin-runtime`: `vpx109` adapter and golden
+  INI/argv generation, EDID/session detection and display/compositor artifacts,
+  and signed runtime manifest verification, atomic store install, and rollback.
+- `plind` (library + `plind` binary): loopback HTTP/JSON + SSE and Unix-socket
+  daemon with per-session bearer token, Host/Origin/CSRF guards, launch state
+  machine and process-group supervisor against the fake VPX stub, Open Tables
+  feed endpoints, redacted diagnostics export, and content-free backup/restore,
+  repair, host-plan, and Steam shortcut helpers. Test transport/resolver
+  injection exists only in the library API; the binary never exposes a
+  loopback-test network backdoor and only writes its token to the 0600 state
+  file (`$XDG_RUNTIME_DIR/plin/plind.json`).
+- `plin-cli` (`plin` binary): `--version`, `validate-config`, `detect`,
+  `feed validate|list|status|enable|disable|install|uninstall`, `launch`,
+  `diagnostics export`, `profile apply`, `runtime verify`, `rollback`,
+  `backup`, `restore`, `repair`, `host-plan`, and `steam-shortcut` (human and
+  `--json` output where sensible).
 - `config/examples/cabinet.toml`: example schema-1 cabinet configuration.
 - `feed/`: feed policy (`feed/README.md`), production public key ring
   (`feed/keys/`, public only), curation checklist, JSON Schema, and test-only
@@ -35,14 +49,16 @@ product. It is not yet a playable bundle.
 - `scripts/ci/rust.sh`: local Rust format/lint/test entry point.
 - `scripts/ci/test-feed.sh`: Open Tables feed security fixture test runner
   (TI-10; local fixtures, no live network).
+- `scripts/ci/test-daemon.sh`: daemon API/SSE/auth, launch supervisor, and CLI
+  command integration tests with the fake VPX fixture (TI-11; temp dirs,
+  loopback ephemeral ports, fixture transports, no live network).
 - `docs/`: architecture, requirements, delivery plan, CI/CD contract, and
   research.
 
-Not yet implemented in this slice: `plind` daemon/API/supervisor, `plin-vpx`
-INI generation, `plin-display` probe/placement, Svelte control UI, VPinFE
-integration, packaging artifacts, and GitHub Actions workflows. Those are
-planned for subsequent walking-skeleton steps; real
-engine/frontend/hardware/legal validation remains deferred to Phase 0/1 work.
+Not yet implemented in this slice: Svelte control UI, VPinFE integration,
+packaging artifacts, and GitHub Actions workflows. Those are planned for
+subsequent walking-skeleton steps; real engine/frontend/hardware/legal
+validation remains deferred to Phase 0/1 work.
 
 ## Quickstart (current walking skeleton)
 
@@ -74,11 +90,29 @@ cargo run --locked --manifest-path rust/Cargo.toml -p plin-cli --bin plin -- \
 cargo run --locked --manifest-path rust/Cargo.toml -p plin-cli --bin plin -- \
   feed status --data-dir /tmp/plin-data --json
 
+# Headless supervised launch against the fake VPX stub (synthetic table path)
+cargo run --locked --manifest-path rust/Cargo.toml -p plin-cli --bin plin -- \
+  launch /path/to/table.vpx --table-id vps:1 \
+  --vpx-bin rust/crates/plind/tests/fixtures/fake_vpx.py --json
+
+# Redacted diagnostics export and content-free backup/restore
+cargo run --locked --manifest-path rust/Cargo.toml -p plin-cli --bin plin -- \
+  diagnostics export --json
+cargo run --locked --manifest-path rust/Cargo.toml -p plin-cli --bin plin -- \
+  backup --json
+
+# Daemon (prints connection info without the token; token lives in the 0600 state file)
+cargo run --locked --manifest-path rust/Cargo.toml -p plind --bin plind -- \
+  --listen-port 0
+
 # Format, lint, and test everything
 bash scripts/ci/rust.sh
 
 # Feed security fixtures (TI-10)
 bash scripts/ci/test-feed.sh
+
+# Daemon/API/supervisor and CLI command tests (TI-11)
+bash scripts/ci/test-daemon.sh
 ```
 
 Feed curation, key custody, license allowlist, and the offline `plin-feed-sign`
@@ -86,9 +120,11 @@ procedure are documented in [feed/README.md](feed/README.md) and
 [feed/curation/CHECKLIST.md](feed/curation/CHECKLIST.md). The production private
 key stays offline outside the repository.
 
-Planned (not yet available) commands include `plin launch <table-id>`,
-`plin profile apply`, `plin runtime verify`, and the `plind` daemon serving the
-setup/control UI.
+The daemon serves the API contract that the Step 6 setup/control UI will use;
+the Svelte control UI and packaging workflows are still planned. Runtime
+`verify` requires `--keys-dir` with trusted runtime public key JSON files
+(`key_id`, `algorithm: "ed25519"`, `public_key` as 64-char hex or base64);
+no runtime trust keys are embedded in the walking skeleton.
 
 ## Documentation
 

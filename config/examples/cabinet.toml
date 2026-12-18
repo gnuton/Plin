@@ -39,6 +39,7 @@ output_mode = "floating"
 
 [[profiles.cabinet.displays]]
 id = "edid:sha256:1794aa4576dabcdd267fde7041f17355390647212fa80b360ee546992436d07d"
+connector_hint = "DP-2"
 role = "dmd"
 mode = { width = 1024, height = 768, refresh = 60, depth = 32 }
 fullscreen = "windowed"

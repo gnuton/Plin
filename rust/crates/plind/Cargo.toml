@@ -1,0 +1,39 @@
+[package]
+name = "plind"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Plin loopback daemon, launch supervisor, diagnostics, and maintenance library"
+
+[lib]
+name = "plind"
+path = "src/lib.rs"
+
+[[bin]]
+name = "plind"
+path = "src/bin/plind.rs"
+
+[dependencies]
+clap = { workspace = true }
+flate2 = { workspace = true }
+getrandom = { workspace = true }
+plin-config = { path = "../plin-config" }
+plin-core = { path = "../plin-core" }
+plin-display = { path = "../plin-display" }
+plin-open-tables = { path = "../plin-open-tables" }
+plin-runtime = { path = "../plin-runtime" }
+plin-vpx = { path = "../plin-vpx" }
+rustix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+signal-hook = { workspace = true }
+tar = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }

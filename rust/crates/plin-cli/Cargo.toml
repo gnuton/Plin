@@ -16,10 +16,16 @@ path = "src/main.rs"
 clap = { workspace = true }
 plin-config = { path = "../plin-config" }
 plin-core = { path = "../plin-core" }
+plin-display = { path = "../plin-display" }
 plin-open-tables = { path = "../plin-open-tables" }
+plind = { path = "../plind" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+signal-hook = { workspace = true }
 
 [dev-dependencies]
+ed25519-dalek = { workspace = true }
+flate2 = { workspace = true }
+plin-runtime = { path = "../plin-runtime" }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
