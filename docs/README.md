@@ -32,6 +32,7 @@ The architect chose:
 | [03-architecture-decision.md](03-architecture-decision.md) | Binding architecture decision: components, data flow, config schema, runtime build strategy, frontend integration, packaging, display tiers, security, legal, risks, and validation gates VG-1 to VG-7 |
 | [04-delivery-plan.md](04-delivery-plan.md) | Scoped walking-skeleton execution slice, phased delivery plan, workstreams, repository layout, CI and virtual-cabinet test rig, reference hardware matrix, release gates, risk register, and effort shape |
 | [05-ci-cd-and-verification.md](05-ci-cd-and-verification.md) | GitHub Actions CI/release workflows, test inventory, iteration loops, Open Tables curation and signing key custody, walking-skeleton versus deferred scope, and push/release checklist |
+| [06-development.md](06-development.md) | Developer setup, repository layout, local CI scripts, GitHub Actions workflows, and packaging/release artifacts for the walking skeleton |
 
 ## Research reports
 
